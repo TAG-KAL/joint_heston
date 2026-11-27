@@ -1,0 +1,17 @@
+Constraints: {'spd_min': 0.3461999298169752, 'condition': 4.689799896897898, 'boundary_certified': True, 'strict_radial_margin': 1.1999999999999997, 'individual_feller': (np.True_, np.False_), 'density_L2_reference': True, 'factor_ordered': True}
+Calls: {90: np.float64(11.103977), 95: np.float64(7.070217), 100: np.float64(3.84994), 105: np.float64(1.748852), 110: np.float64(0.700177)}
+Surface diagnostics: {'lower_violation': 0.0, 'upper_violation': 0.0, 'monotonicity_violation': 0.0, 'convexity_violation': 0.0, 'vertical_spread_violation': 0.0, 'tolerance': 1e-06, 'passed': True}
+Unique propagated payoff states: 1
+European put: 3.401787716559107
+Bermudan put: 3.425309225801004
+Up-and-out / up-and-in: 1.5848876930200464 2.2650525038118783
+Cash digital: 0.5374892321015688
+Asset digital: 57.60224678949425
+Asian: SimulationResult(value=2.3423385515951973, standard_error=0.07229867938296412, paths=2048, steps=64)
+Perpetual mark/funding rate/expected Q cash: 100.25231778688493 0.029814515953868255 0.43701558454063466
+Forward mark: 100.45101402046012
+Variance strike: 0.060947712202185436
+Quote likelihood + particle filter: 7.730838298765107
+Direct Laguerre return likelihood: 4.388872472427601
+Synthetic funding fit: 4.000058487046135 objective 8.581938877814224e-09 success True
+Refinement: {'value': 3.8530594526692052, 'history': [{'n': 4, 'settings': {'log_modes': 12, 'quad_nodes': 80}, 'value': 3.8759477585897875, 'change': None}, {'n': 4, 'settings': {'log_modes': 18, 'quad_nodes': 100}, 'value': 3.8499401968319247, 'change': 0.026007561757862785}, {'n': 4, 'settings': {'log_modes': 24, 'quad_nodes': 120}, 'value': 3.8530594526692052, 'change': 0.0031192558372805657}], 'status': 'REFINEMENT_TOLERANCE_MET'}

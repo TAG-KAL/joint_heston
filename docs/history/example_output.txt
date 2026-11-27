@@ -1,0 +1,18 @@
+C.6 benchmark: minimum correlation eigenvalue = 0.3461999298169752
+Constant premium: 0.016482393203639326
+
+Conditional transforms at z=8i, tau=.04:
+ N       omega=0                    omega=.5                   omega=1
+ 8  0.9279812965+0.0191421532j  0.9226859328+0.0134372692j  0.9244968473+0.0061162342j
+16  0.9280775030+0.0191411361j  0.9227657298+0.0134409983j  0.9245888946+0.0061246938j
+24  0.9280655332+0.0191420135j  0.9227567168+0.0134411754j  0.9245781573+0.0061245146j
+
+Reduced-basis training seconds: 0.1226
+Reduced conditional discrepancy: 3.2325720407242605e-07
+Stationary mixed moment: 0.06530765626699549 linear residual: 1.04795896071508e-12
+Physical log-return mean / variance: 0.0022800000000000003 0.0023896933343561305
+Q continuous realized variance swap: 0.06102076202508227
+Illustrative compatible perpetual mark: 100.25231778688493
+Implied local funding coefficients: [ 0.02808    -0.33485805  0.61285477  0.00352587]
+Illustrative European call / put: 3.8669882331851895 3.418672194807641
+Synthetic calibration: kappa_q1, lambda_q = 3.999999999999561 0.799999999999907 cost = 1.2970495697255648e-29 success = True
