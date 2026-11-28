@@ -23,6 +23,12 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.be
 
 Reproduction commands for individual performance experiments are in the [C.12](docs/derivations/c12_algebraic_laguerre_and_observations.md) and [C.13](docs/derivations/c13_canonical_variance_resolvents.md) numerical notes.
 
+## Fifteen-minute binary Asian with a perpetual hedge
+
+`BinaryAsian(strike=100, cash=1)` pays one dollar if the arithmetic mean of the final 60 one-second spot closes exceeds 100. The fixings are at seconds 841 through 900 after entry. A tie pays zero. The simulation uses a 365-day year.
+
+Run `python -m examples.binary_asian_perp` to price the claim under Q and size a static linear-perpetual hedge under the physical measure. The example holds one long binary, fits the hedge on simulated gains including funding, and reports expiry P&L dispersion on a second set of paths.
+
 ## New v0.8 interfaces
 
 ```python

@@ -7,7 +7,14 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import minimize
 
-from ..contracts import Forward, Futures, LinearPerpetual, Option, VarianceSwap
+from ..contracts import (
+    BinaryAsian,
+    Forward,
+    Futures,
+    LinearPerpetual,
+    Option,
+    VarianceSwap,
+)
 from ..contracts.settlement import AnchoredInversePerpetual
 from ..core import simulate_states
 from ..pricing.unified import Stock
@@ -78,7 +85,9 @@ class Portfolio:
         seed=0,
         finance=True,
     ):
+        """Simulate gains on a common grid, settling binary Asians at expiry."""
         P = pricer.params
+        binary = None
         for h in self.holdings:
             c = h.contract
             if not isinstance(
@@ -86,6 +95,7 @@ class Portfolio:
                 (
                     Stock,
                     Option,
+                    BinaryAsian,
                     Forward,
                     Futures,
                     LinearPerpetual,
@@ -97,13 +107,28 @@ class Portfolio:
                     "Holding-period state/payoff tracking not implemented for "
                     + type(c).__name__
                 )
+            if isinstance(c, BinaryAsian):
+                if horizon != c.maturity:
+                    raise ValueError(
+                        "Binary Asian scenarios require a holding horizon equal to expiry"
+                    )
+                binary = c
             if isinstance(c, Option) and c.exercise:
                 raise NotImplementedError(
                     "Early exercise decisions inside holding horizon not implemented"
                 )
             if hasattr(c, "maturity") and horizon > c.maturity:
                 raise ValueError("Horizon cannot exceed contract maturity")
-        sc = simulate_states(P, S, v, horizon, paths, steps, measure, seed)
+        # All BinaryAsian contracts share the same final-minute fixing schedule.
+        times = None if binary is None else binary.simulation_times(steps)
+        rng = np.random.default_rng(seed)
+        sc = simulate_states(P, S, v, horizon, paths, steps, measure, rng, times=times)
+        if binary is not None:
+            # Use separate Q paths for the initial mark and common Q draws across
+            # strikes. Drawing the mark seed here preserves the seeded P path sample.
+            mark_seed = np.random.SeedSequence(
+                rng.integers(2**32, size=4), spawn_key=(1,)
+            )
         V = sc.variance[:, -1]
         ST = sc.spot[:, -1]
         dt = np.diff(sc.times)
@@ -113,13 +138,26 @@ class Portfolio:
         capital = []
         for h in self.holdings:
             c = h.contract
-            mark = pricer.price(c, S, v)
+            if isinstance(c, BinaryAsian):
+                mark = pricer.price(
+                    c,
+                    S,
+                    v,
+                    allow_simulation=True,
+                    paths=paths,
+                    steps=steps,
+                    seed=mark_seed,
+                )
+            else:
+                mark = pricer.price(c, S, v)
             marks.append(mark)
             is_settled = isinstance(
                 c, (Futures, LinearPerpetual, AnchoredInversePerpetual)
             )
             capital.append(0.0 if is_settled else mark)
-            if isinstance(c, Stock):
+            if isinstance(c, BinaryAsian):
+                terminal = c.payoff(sc.spot, sc.times)
+            elif isinstance(c, Stock):
                 # reinvest dividends in cash at r to holding horizon
                 dividends = (
                     c.multiplier
@@ -200,6 +238,31 @@ class Portfolio:
             measure,
             sc,
         )
+
+    def minimum_variance_hedge(self, scenarios, hedge_index):
+        """Total units of the chosen instrument minimizing sample P&L variance.
+
+        Other holdings keep their current positions. The covariance uses the
+        scenario instrument gains, including the perpetual's funding cash flows.
+        """
+        if (
+            isinstance(hedge_index, bool)
+            or not isinstance(hedge_index, (int, np.integer))
+            or not 0 <= hedge_index < len(self.holdings)
+        ):
+            raise ValueError("Expected a holding index for the hedge")
+        other = self.positions
+        covariance = np.asarray(scenarios.covariance)
+        if covariance.shape != (other.size, other.size):
+            raise ValueError("Scenario covariance dimensions must match holdings")
+        unit_variance = covariance[hedge_index, hedge_index]
+        if not np.isfinite(unit_variance) or unit_variance <= 0:
+            raise ValueError("Hedge instrument requires positive finite gain variance")
+        other[hedge_index] = 0
+        units = -(other @ covariance[:, hedge_index]) / unit_variance
+        if not np.isfinite(units):
+            raise ValueError("Nonfinite hedge covariance or position")
+        return float(units)
 
     def evaluate_risk(self, scenarios, confidence=0.95):
         return gain_statistics(scenarios.gains, self.positions, confidence)

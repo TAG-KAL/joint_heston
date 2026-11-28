@@ -1,10 +1,7 @@
 """C.13 finite comparisons. Set single-threaded BLAS before starting Python."""
 
 import argparse
-import json
 from functools import partial
-from statistics import median
-from time import perf_counter
 
 import numpy as np
 from scipy.linalg import solve
@@ -14,24 +11,12 @@ from joint_heston.analytical.mobius import endpoint_factors, endpoint_kernel
 from joint_heston.differentiation.real_jets import RealJet
 from joint_heston.pricing.realspace import RealGenerator
 
+from ._benchmark import report, timed
 from .benchmark_performance_v09 import joint
-
-
-def timed(action, repeats=1):
-    samples = []
-    for _ in range(repeats):
-        start = perf_counter()
-        value = action()
-        samples.append(perf_counter() - start)
-    return value, median(samples)
 
 
 def relative(x, reference):
     return float(np.linalg.norm(x - reference) / np.linalg.norm(reference))
-
-
-def report(**data):
-    print(json.dumps(data, allow_nan=False), flush=True)
 
 
 def variance_solve(n):

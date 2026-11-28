@@ -267,9 +267,9 @@ def continuous_variance(
     )
     X = np.zeros(T3.shape)
     X[0, 0] = (cap - grid) / c.denominator
-    Y = expm_multiply(T * T3.operator(), X.ravel(order="F"), traceA=T * T3.trace).reshape(
-        T3.shape, order="F"
-    )
+    Y = expm_multiply(
+        T * T3.operator(), X.ravel(order="F"), traceA=T * T3.trace
+    ).reshape(T3.shape, order="F")
     l1, l2 = E.evaluation(v)
     put = (
         c.notional

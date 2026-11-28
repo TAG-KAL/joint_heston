@@ -93,9 +93,12 @@ def measure(cases, repeats, output=None):
             start = perf_counter()
             result = run()
             samples.append(perf_counter() - start)
-        arrays[name] = np.concatenate([np.ravel(a) for a in result])
+        if output:
+            arrays[name] = np.concatenate([np.ravel(a) for a in result])
         print(
-            json.dumps({"workload": name, "seconds": samples, "median": median(samples)}),
+            json.dumps(
+                {"workload": name, "seconds": samples, "median": median(samples)}
+            ),
             flush=True,
         )
     if output:

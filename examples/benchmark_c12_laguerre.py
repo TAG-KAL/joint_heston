@@ -8,8 +8,6 @@ times value-only pricing and all five score columns at previously unseen jump pa
 
 import argparse
 from functools import lru_cache
-from statistics import median
-from time import perf_counter
 
 import numpy as np
 from scipy.fft import fft
@@ -24,19 +22,10 @@ from joint_heston.spectral.log_algebra import (
     laguerre_functions,
 )
 
-from .benchmark_c12 import report
+from ._benchmark import report, timed
 
 H, MU, SIGMA = 8.0, -0.05, 0.12
 MEANS = np.array([MU, -MU])
-
-
-def timed(fn, repeats, *args):
-    samples = []
-    for _ in range(repeats):
-        start = perf_counter()
-        result = fn(*args)
-        samples.append(perf_counter() - start)
-    return result, median(samples)
 
 
 def density(y):

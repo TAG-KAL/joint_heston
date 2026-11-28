@@ -5,13 +5,10 @@ Times are single runs with fresh engines and shared process-level basis caches.
 """
 
 import argparse
-import json
 from dataclasses import asdict
 from time import perf_counter
 
 import numpy as np
-from benchmark_fit_v09 import fit, synthetic_quotes
-from benchmark_performance_v09 import FILTER, PRICING, V, joint
 from scipy.linalg import block_diag, null_space
 
 from joint_heston import (
@@ -25,9 +22,9 @@ from joint_heston import (
 )
 from joint_heston.pricing.realspace import RealGenerator
 
-
-def report(**fields):
-    print(json.dumps(fields, allow_nan=False), flush=True)
+from ._benchmark import report, timed
+from .benchmark_fit_v09 import fit, synthetic_quotes
+from .benchmark_performance_v09 import FILTER, PRICING, V, joint
 
 
 def _relative_error(actual, reference):
@@ -219,9 +216,9 @@ def jump_comparison():
         _, scores, grad = cal.analytic_jacobian(free=names)
         hessian = cal.curvature(free=names, method="analytic").matrix
         joint_seconds = perf_counter() - start
-        start = perf_counter()
-        kappa, intensity, objective, nfev, njev = fit(quotes, pricing)
-        fit_seconds = perf_counter() - start
+        (kappa, intensity, objective, nfev, njev), fit_seconds = timed(
+            fit, 1, quotes, pricing
+        )
         values = {
             "price": price,
             "loss": ev.loss,
@@ -269,15 +266,11 @@ def calibration_comparison():
         cal = joint()
         cal.pricing_settings = dict(PRICING, propagation=propagation)
         cal.filter_settings = dict(FILTER, propagation=propagation)
-        start = perf_counter()
-        jac, scores, gradient = cal.analytic_jacobian(free=names)
-        jac_seconds = perf_counter() - start
-        start = perf_counter()
-        curvature = cal.curvature(free=names, method="analytic")
-        hessian_seconds = perf_counter() - start
-        start = perf_counter()
-        kappa, intensity, loss, nfev, njev = fit(quotes, cal.pricing_settings)
-        fit_seconds = perf_counter() - start
+        (jac, scores, gradient), jac_seconds = timed(cal.analytic_jacobian, free=names)
+        curvature, hessian_seconds = timed(cal.curvature, free=names, method="analytic")
+        (kappa, intensity, loss, nfev, njev), fit_seconds = timed(
+            fit, 1, quotes, cal.pricing_settings
+        )
         values = (jac, scores, gradient, curvature.matrix, [kappa, intensity], loss)
         if baseline is None:
             baseline = values

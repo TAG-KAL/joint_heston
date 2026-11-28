@@ -77,7 +77,7 @@ def test_reachable_taylor_blocks_with_seeded_derivative_and_multiple_rhs():
         init[ring.lookup[(0, 1)]] = rng.normal(size=(n, 2))
         used = []
 
-        def block(i, dense):
+        def block(i, dense, blocks=blocks, used=used):
             used.append(dense)
             return blocks[i] if dense else aslinearoperator(blocks[i])
 

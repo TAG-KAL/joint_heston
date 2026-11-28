@@ -1,6 +1,4 @@
-"""Compare batched tensor action with scalar-RHS contractions in same code.
-Timings are local and matched to the same finite generator, not continuum errors.
-"""
+"""Time a finite return kernel using scalar and batched tensor contractions."""
 
 from time import perf_counter
 
@@ -11,37 +9,45 @@ from joint_heston import DirectReturnFilter, Engine, benchmark
 
 
 def run():
-    F = DirectReturnFilter(
+    return_filter = DirectReturnFilter(
         Engine(benchmark(), 6), log_modes=20, log_scale=12.0, jump_nodes=24
     )
-    G = F.G
-    n = F.n
-    X = np.kron(F.log.values(0.0)[:, None], np.eye(n))
-    t = 0.025
-    old = LinearOperator(
-        (G.size, G.size),
-        matvec=G.action,
-        rmatvec=lambda x: G.action(x, True),
+    generator = return_filter.G
+    log_delta = return_filter.log.values(0.0)
+    terminal = np.kron(log_delta[:, None], np.eye(return_filter.n))
+    duration = 0.025
+
+    # Providing only vector callbacks makes LinearOperator apply each column separately.
+    scalar_operator = LinearOperator(
+        (generator.size, generator.size),
+        matvec=generator.action,
+        rmatvec=lambda vector: generator.action(vector, True),
         dtype=float,
     )
-    new = G.linear()
-    a = perf_counter()
-    Y = expm_multiply(t * old, X, traceA=t * G.trace)
-    b = perf_counter() - a
-    a = perf_counter()
-    Z = expm_multiply(t * new, X, traceA=t * G.trace)
-    c = perf_counter() - a
+    batched_operator = generator.linear()
+
+    started = perf_counter()
+    scalar_kernel = expm_multiply(
+        duration * scalar_operator, terminal, traceA=duration * generator.trace
+    )
+    scalar_seconds = perf_counter() - started
+    started = perf_counter()
+    batched_kernel = expm_multiply(
+        duration * batched_operator, terminal, traceA=duration * generator.trace
+    )
+    batched_seconds = perf_counter() - started
+
     print(
         "kernel shape",
-        Z.shape,
+        batched_kernel.shape,
         "scalar-RHS seconds",
-        b,
+        scalar_seconds,
         "batch seconds",
-        c,
+        batched_seconds,
         "max absolute difference",
-        np.max(abs(Y - Z)),
+        np.max(abs(scalar_kernel - batched_kernel)),
         "speed ratio",
-        b / c,
+        scalar_seconds / batched_seconds,
     )
 
 

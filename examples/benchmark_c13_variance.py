@@ -17,6 +17,8 @@ from scipy.special import gammaln, roots_genlaguerre
 from joint_heston.differentiation.second_order import BasisJet, Jet, laguerre
 from joint_heston.spectral import Basis
 
+from ._benchmark import report
+
 
 def _sqrt_gamma_ratio(k):
     """Gamma(k+1/2)/Gamma(k) via shifted Stirling expansion in Decimal."""
@@ -134,8 +136,6 @@ def timed(fun, bases):
 
 
 def compare(cutoffs, repeats):
-    from .benchmark_c12 import report
-
     reference = decimal_diagonals([n - 1 for n in cutoffs])
     for n in cutoffs:
         bases = [Basis(0.9 + (i - repeats + 1) * 1e-8, 0.02, n) for i in range(repeats)]

@@ -11,6 +11,7 @@ from ..admissibility import boundary
 from ..contracts import (
     Asian,
     Barrier,
+    BinaryAsian,
     Forward,
     Futures,
     InversePerpetual,
@@ -383,7 +384,7 @@ class PricingEngine:
             }[type(contract)](self, contract, S, v)
         if isinstance(contract, ForwardStart):
             return self.forward_start(contract, S, v)
-        if isinstance(contract, (Asian, Lookback)):
+        if isinstance(contract, (Asian, BinaryAsian, Lookback)):
             if not kwargs.get("allow_simulation", False):
                 raise ValueError(
                     "Path payoff requires explicit allow_simulation=True; sampling/time discretization error"

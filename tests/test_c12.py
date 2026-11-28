@@ -112,7 +112,7 @@ def test_integrated_jump_scores_against_adaptive_integral(mu, sigma, m):
     for sign in [1, -1]:
         mean = sign * mu
 
-        def integrand(u):
+        def integrand(u, mean=mean, sign=sign):
             a = 8 * (mean + sigma * u)
             c = np.exp(-a / 2) * eval_laguerre(np.arange(2 * m), a)
             scores = np.array(

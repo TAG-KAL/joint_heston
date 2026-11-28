@@ -832,6 +832,28 @@ class MatrixFreeShift(ShiftedCanonical):
             x = flat.reshape(states)
             return (self.shift * x - self.time * G.mode_action(x, self.adjoint)).ravel()
 
+        def solve_column(unit, size, scale, precondition, cycles):
+            # Leave room for rounding when restoring physical units.
+            value, count = _fgmres(
+                action, precondition, unit, 0.9 * rtol * size, cycles=cycles
+            )
+            with np.errstate(over="ignore", invalid="ignore"):
+                physical = value * scale
+            if not np.isfinite(physical).all():
+                raise ArithmeticError("Shifted solution exceeds floating-point range")
+            error = np.linalg.norm(unit - action(physical / scale))
+            if not np.isfinite(error) or error > rtol * size:
+                raise ArithmeticError("Rescaled shifted solution exceeded tolerance")
+            return physical, error, count
+
+        def primary(v):
+            return self.precondition(v.reshape(states)).ravel()
+
+        def correlated(v):
+            return self._precondition(
+                v.reshape(states), "correlated", min(self.inner_rtol, 1e-10)
+            ).ravel()
+
         # Scale columns before taking norms. Rescaling the accepted solution
         # can lose bits in the subnormal range, so recheck its physical residual.
         result = np.zeros_like(b, dtype=complex)
@@ -849,39 +871,14 @@ class MatrixFreeShift(ShiftedCanonical):
                 methods.append(method)
                 continue
 
-            def solve_column(precondition, cycles):
-                # Leave room for rounding when restoring physical units.
-                value, count = _fgmres(
-                    action, precondition, unit, 0.9 * rtol * size, cycles=cycles
-                )
-                with np.errstate(over="ignore", invalid="ignore"):
-                    physical = value * scale
-                if not np.isfinite(physical).all():
-                    raise ArithmeticError(
-                        "Shifted solution exceeds floating-point range"
-                    )
-                error = np.linalg.norm(unit - action(physical / scale))
-                if not np.isfinite(error) or error > rtol * size:
-                    raise ArithmeticError(
-                        "Rescaled shifted solution exceeded tolerance"
-                    )
-                return physical, error, count
-
             try:
-                physical, error, count = solve_column(
-                    lambda v: self.precondition(v.reshape(states)).ravel(), 3
-                )
+                physical, error, count = solve_column(unit, size, scale, primary, 3)
             except (ArithmeticError, np.linalg.LinAlgError):
                 if not self.fallback:
                     raise
                 method = "correlated"
 
-                def full(v):
-                    return self._precondition(
-                        v.reshape(states), method, min(self.inner_rtol, 1e-10)
-                    ).ravel()
-
-                physical, error, count = solve_column(full, 8)
+                physical, error, count = solve_column(unit, size, scale, correlated, 8)
             result[:, :, j] = physical.reshape(states[:2])
             errors[j] = error * scale
             residuals.append(error / size)

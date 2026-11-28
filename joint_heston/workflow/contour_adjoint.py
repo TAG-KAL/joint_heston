@@ -248,13 +248,16 @@ def contour_adjoint_operator(cal, P, free, base_loss=None):
                     result += contribution
                     reports.append((field.forward_report, report))
                 cal.last_contour_adjoint = {
-                    "method": "contour_adjoint", "reports": tuple(reports)
+                    "method": "contour_adjoint",
+                    "reports": tuple(reports),
                 }
                 return result
             except (ArithmeticError, np.linalg.LinAlgError) as exc:
                 reason = str(exc)
         cal.last_contour_adjoint = {
-            "method": "directional_fallback", "reason": reason, "reports": ()
+            "method": "directional_fallback",
+            "reason": reason,
+            "reports": (),
         }
         if mixed:
             return hessian_vector_operator(cal, P, names, base_loss=base)(direction)

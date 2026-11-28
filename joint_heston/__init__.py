@@ -5,6 +5,7 @@ from .constraints import Coordinates
 from .contracts import (
     Asian,
     Barrier,
+    BinaryAsian,
     Forward,
     Futures,
     InversePerpetual,
@@ -207,6 +208,7 @@ __all__ = [
     "Barrier",
     "BasisFitResult",
     "BasisFundingRule",
+    "BinaryAsian",
     "BoundedClaim",
     "CalibrationResult",
     "CalibrationVerification",
