@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 
 import numpy as np
+from scipy.linalg import expm
 from scipy.special import roots_legendre
 
 from .admissibility import certify
@@ -17,6 +18,7 @@ from .spectral import (
     reduced_bases,
 )
 from .spectral.laguerre import cutoff_setting, variance_cutoffs
+from .spectral.tensor import compress_terms, separable_propagate
 
 
 @dataclass
@@ -29,10 +31,32 @@ class Result:
     cutoff: int | tuple[int, int]
     rank: int | None = None
     notes: str = "Finite cutoff; continuum convergence unverified."
+    backend: str = "analytical"
+
+
+TRANSFORM_BACKENDS = ("action", "dense", "schur", "tridiagonal", "contour")
+
+
+def _dense_action(operator, initial, time):
+    vector = expm(time * operator.dense()) @ initial.ravel(order="F")
+    return vector.reshape(operator.shape, order="F")
 
 
 class Engine:
-    def __init__(self, params, n=16, density_nodes=48, allow_unclassified=False):
+    def __init__(
+        self,
+        params,
+        n=16,
+        density_nodes=48,
+        allow_unclassified=False,
+        *,
+        backend="action",
+    ):
+        if backend not in TRANSFORM_BACKENDS:
+            raise ValueError(
+                f"Unknown transform backend {backend!r}. Choose from {TRANSFORM_BACKENDS}"
+            )
+        self.backend = backend
         self.params = params
         self.variance_shape = variance_cutoffs(n)
         n1, n2 = self.variance_shape
@@ -47,6 +71,7 @@ class Engine:
         )
         self._density = None
         self._density_matrix = None
+        self._compressed_density = None
         self.reduction = None
         self._operator_cache = {}
         self._resolvent_cache = {}
@@ -83,6 +108,13 @@ class Engine:
             )
             matrix.setflags(write=False)
             self._density_matrix = matrix
+        if self._density_matrix is None:
+            # Matrix-free cutoffs: the 3*nodes quadrature terms have low
+            # Kronecker rank; one SVD recompression per engine (weight is a
+            # scalar factor) keeps the operator to ~1e-14 relative.
+            if self._compressed_density is None:
+                self._compressed_density = compress_terms(terms, self.variance_shape)
+            terms = self._compressed_density
         return terms, self._density_matrix
 
     def operators(self, args):
@@ -107,6 +139,10 @@ class Engine:
         """
         from .numerics.variance_resolvent import VarianceResolvent
 
+        if method == "auto":
+            # Resolve here (same rule as VarianceResolvent) so "auto" and the
+            # method it selects share one cached plan and Schur setup.
+            method = "schur" if max(self.variance_shape) <= 32 else "tridiagonal"
         key = (replace(args, p=(0, 0)), method)
         if key not in self._resolvent_cache:
             solver = VarianceResolvent(self, key[0], method)
@@ -129,43 +165,101 @@ class Engine:
             raise ValueError(f"{cert.status}: {cert.reason}")
         return cert
 
-    def response(self, args, tau):
-        key = (args, float(tau))
+    def _backend(self, backend):
+        selected = self.backend if backend is None else backend
+        if selected not in TRANSFORM_BACKENDS:
+            raise ValueError(
+                f"Unknown transform backend {selected!r}. Choose from {TRANSFORM_BACKENDS}"
+            )
+        return selected
+
+    def _propagate(self, args, initial, time, backend, *, independent=False):
+        if backend == "contour":
+            from .numerics.variance_exponential import variance_contour
+
+            plan = self.variance_resolvent(args)
+            value, _ = variance_contour(plan, time, initial, independent=independent)
+            return value
+        if backend in ("schur", "tridiagonal"):
+            from .numerics.variance_exponential import variance_exponential
+
+            plan = self.variance_resolvent(args, backend)
+            return variance_exponential(plan, time, initial, independent=independent)
+        if independent:
+            return self._independent(args, initial, time, backend)
+        full = self.operators(args)[1][0]
+        if backend == "dense":
+            return _dense_action(full, initial, time)
+        return full.propagate(initial, time)
+
+    def _independent(self, args, initial, time, backend):
+        """Uncorrelated finite semigroup e^{tj} expm(tG1) X expm(tG2)^T (all backends)."""
+        if backend in ("action", "dense"):
+            c, (_, _, _, G) = self.operators(args)
+            scalar = c.j
+        else:
+            # Reuse the resolvent plan's single-factor bands; no 2-D operator assembly.
+            plan = self.variance_resolvent(
+                args, "auto" if backend == "contour" else backend
+            )
+            G = [band.dense() for band in plan.bands]
+            scalar = plan.scalar
+        return separable_propagate(G[0], G[1], scalar, initial, time)
+
+    def response(self, args, tau, *, backend=None):
+        backend = self._backend(backend)
+        key = (args, float(tau), backend)
         if key not in self._response_cache:
-            _c, (full, ref, cross, _) = self.operators(args)
             X = self.initial(args.p)
             if len(self._response_cache) >= 64:
                 self._response_cache.pop(next(iter(self._response_cache)))
-            W = finite_response(full, ref, cross, X, tau)
+            if backend == "action":
+                _c, (full, ref, cross, _) = self.operators(args)
+                W = finite_response(full, ref, cross, X, tau)
+            else:
+                # The autonomous triangular response is exactly the difference
+                # of the two finite semigroups acting on the same terminal state.
+                W = self.full_solution(args, tau, backend=backend) - self._propagate(
+                    args, X, tau, backend, independent=True
+                )
             W.setflags(write=False)
             self._response_cache[key] = W
         return self._response_cache[key]
 
-    def full_solution(self, args, tau):
-        key = (args, float(tau))
+    def full_solution(self, args, tau, *, backend=None):
+        backend = self._backend(backend)
+        key = (args, float(tau), backend)
         if key not in self._full_cache:
             if len(self._full_cache) >= 64:
                 self._full_cache.pop(next(iter(self._full_cache)))
-            X = self.operators(args)[1][0].propagate(self.initial(args.p), tau)
+            X = self._propagate(args, self.initial(args.p), tau, backend)
             X.setflags(write=False)
             self._full_cache[key] = X
         return self._full_cache[key]
 
-    def train(self, queries, rank):
+    def train(self, queries, rank, *, backend=None):
         snapshots = []
         for a, t in queries:
-            snapshots.append(self.response(a, t))
+            snapshots.append(self.response(a, t, backend=backend))
             snapshots.append(self.initial(a.p))
             C, D = affine(self.params, coefficients(self.params, a), a.p, t)
             snapshots.append(np.exp(C) * self.initial(D))
         self.reduction = reduced_bases(snapshots, rank)
         return self.reduction
 
-    def evaluate(self, args, tau, v, method="triangular", time_nodes=12):
+    def evaluate(
+        self, args, tau, v, method="triangular", time_nodes=12, *, backend=None
+    ):
+        """Evaluate a conditional transform, optionally overriding the engine's solver."""
+        backend = self._backend(backend)
         v = state(v)
         cert = self._check(args, tau, v)
         if method not in ("triangular", "full", "continuum", "reduced"):
             raise ValueError("Unknown method")
+        if method == "reduced" and backend not in ("action", "dense"):
+            raise ValueError(
+                "Reduced POD coordinates support the action and dense backends"
+            )
         if tau == 0:
             return Result(
                 np.exp(np.dot(args.p, v)),
@@ -209,31 +303,35 @@ class Engine:
                 self.cutoff,
                 notes="Decoupled operator",
             )
-        c, (full, ref, cross, _) = self.operators(args)
         l1, l2 = self.evaluation(v)
-        X = self.initial(args.p)
         rank = None
         if method == "full":
-            y = self.full_solution(args, tau)
-            return Result(l1 @ y @ l2, None, None, cert, method, self.cutoff)
+            y = self.full_solution(args, tau, backend=backend)
+            return Result(
+                l1 @ y @ l2, None, None, cert, method, self.cutoff, backend=backend
+            )
         if method == "triangular":
-            W = self.response(args, tau)
+            W = self.response(args, tau, backend=backend)
         elif method == "reduced":
             if self.reduction is None:
                 raise ValueError("Train a reduced basis first")
             U, V = self.reduction
             rank = min(U.shape[1], V.shape[1])
-            Z = finite_response(
-                full.reduce(U, V),
-                ref.reduce(U, V),
-                cross.reduce(U, V),
-                U.T @ X @ V,
-                tau,
-            )
+            _c, (full, ref, cross, _) = self.operators(args)
+            small_full, small_ref = full.reduce(U, V), ref.reduce(U, V)
+            terminal = U.T @ self.initial(args.p) @ V
+            if backend == "dense":
+                Z = _dense_action(small_full, terminal, tau) - _dense_action(
+                    small_ref, terminal, tau
+                )
+            else:
+                Z = finite_response(
+                    small_full, small_ref, cross.reduce(U, V), terminal, tau
+                )
             W = U @ Z @ V.T
         else:
             nodes, weights = roots_legendre(time_nodes)
-            W = np.zeros(full.shape, complex)
+            W = np.zeros(self.variance_shape, complex)
             for s, w in zip(tau * (nodes + 1) / 2, tau * weights / 2):
                 C_s, D_s = affine(self.params, c, args.p, s)
                 K = c.cross + c.ell21 * D_s[0] + c.ell12 * D_s[1] + c.d12 * D_s.prod()
@@ -250,24 +348,32 @@ class Engine:
                             self.params, self.bases, D_s, self.density_nodes
                         )
                     )
-                W += w * full.propagate(source, tau - s)
+                W += w * self._propagate(args, source, tau - s, backend)
         corr = l1 @ W @ l2
-        return Result(h0 + corr, h0, corr, cert, method, self.cutoff, rank)
+        return Result(
+            h0 + corr, h0, corr, cert, method, self.cutoff, rank, backend=backend
+        )
 
-    def compare(self, args, tau, v, larger_n, method="triangular"):
-        a = self.evaluate(args, tau, v, method)
+    def compare(self, args, tau, v, larger_n, method="triangular", *, backend=None):
+        backend = self._backend(backend)
+        a = self.evaluate(args, tau, v, method, backend=backend)
         b = Engine(
-            self.params, larger_n, self.density_nodes, self.allow_unclassified
+            self.params,
+            larger_n,
+            self.density_nodes,
+            self.allow_unclassified,
+            backend=backend,
         ).evaluate(args, tau, v, method)
         return a, b, abs(a.value - b.value)
 
-    def schedule(self, intervals, p=(0, 0)):
+    def schedule(self, intervals, p=(0, 0), *, backend=None):
         """Full finite semigroup chronological composition, no analytic reference replacement."""
+        backend = self._backend(backend)
         X = self.initial(p)
         for args, t in reversed(intervals):
             if args.p != (0, 0):
                 raise ValueError("Use explicit terminal p, not interval p")
-            X = self.operators(args)[1][0].propagate(X, t)
+            X = self._propagate(args, X, t, backend)
         return X
 
     def sensitivity(
@@ -300,8 +406,11 @@ class Engine:
 
         return mixed_jet(self, args, tau, v, orders, method, **kwargs)
 
-    def conditional_values(self, args, tau, states, method="triangular"):
+    def conditional_values(
+        self, args, tau, states, method="triangular", *, backend=None
+    ):
         """One propagation, vectorized evaluation at many conditional variance states."""
+        backend = self._backend(backend)
         V = np.asarray(states, float)
         if (
             V.ndim != 2
@@ -327,11 +436,19 @@ class Engine:
         l1, l2 = [b.values(V[:, i]) for i, b in enumerate(self.bases)]
         if method == "full":
             return np.einsum(
-                "im,ij,jm->m", l1, self.full_solution(args, tau), l2, optimize=True
+                "im,ij,jm->m",
+                l1,
+                self.full_solution(args, tau, backend=backend),
+                l2,
+                optimize=True,
             )
         if method != "triangular":
             raise NotImplementedError("Batched evaluation supports triangular or full")
         C, D = affine(self.params, c, args.p, tau)
         return np.exp(C + V @ D) + np.einsum(
-            "im,ij,jm->m", l1, self.response(args, tau), l2, optimize=True
+            "im,ij,jm->m",
+            l1,
+            self.response(args, tau, backend=backend),
+            l2,
+            optimize=True,
         )

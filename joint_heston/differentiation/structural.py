@@ -43,28 +43,6 @@ def from_natural(P, x):
     )
 
 
-def shape_connection(basis, delta):
-    """Connection coefficients to Laguerre order k+delta-1 and their shape derivative."""
-    k = basis.k
-    n = basis.n
-    idx = np.arange(n)
-    m, j = np.triu_indices(n)
-
-    def logq(k):
-        return 0.5 * (gammaln(idx + 1) + gammaln(k) - gammaln(k + idx))
-
-    q0, q1 = logq(k), logq(k + delta)
-    coeff = np.ones(n)
-    for i in range(1, n):
-        coeff[i] = coeff[i - 1] * (i - 1 - delta) / i
-    C = np.zeros((n, n))
-    C[m, j] = (-1.0) ** (j - m) * coeff[j - m] * np.exp(q0[j] - q1[m])
-    d0 = -0.5 * (digamma(k + idx) - digamma(k))
-    d1 = -0.5 * (digamma(k + delta + idx) - digamma(k + delta))
-    Ck = C * (d0[None, :] - d1[:, None])
-    return C, Ck
-
-
 def basis_direction(b, dk, ds):
     n = b.n
     idx = np.arange(n)

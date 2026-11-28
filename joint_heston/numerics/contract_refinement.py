@@ -78,7 +78,10 @@ def refine_contract(pricer, c, S, v, atol=1e-3, rtol=1e-3, levels=3, controls=No
     def run(n, m, k, axis, settings_overrides=None):
         opts = {**settings, "log_modes": m, **(settings_overrides or {})}
         p = PricingEngine(
-            Engine(E.params, n, E.density_nodes, E.allow_unclassified), **opts
+            Engine(
+                E.params, n, E.density_nodes, E.allow_unclassified, backend=E.backend
+            ),
+            **opts,
         )
         val = p.price(c, S, v, **k)
         detail = getattr(p, "last_american", getattr(p, "last_path", None))

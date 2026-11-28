@@ -17,6 +17,7 @@ from ..spectral.density import density_batches
 from ..spectral.variance_connection import multiplication_family
 from ..spectral.variance_multiplication import unit_gram
 from ..statistics.jets import Series, _jet_action
+from .propagation import ring_propagate
 from .structural import NAMES, natural_vector
 
 IDX = ((0, 0), (0, 1), (1, 0), (1, 1))
@@ -431,11 +432,25 @@ def structural_second(E, A, t, v, direction_x, direction_y=None, method="triangu
         init = U.T @ init @ V
         ev = U.T @ ev @ V
     initial = np.array([x.ravel(order="F") for x in init.a])
-    res = Jet.pack(_jet_action(ops, RING, initial, t))
+
+    def propagate(generators, independent):
+        if method == "reduced":
+            return _jet_action(generators, RING, initial, t)
+        # Exact one-factor ring exponential (reference); dense or Krylov (full).
+        values = ring_propagate(
+            RING.pairs,
+            generators,
+            [x.reshape(init.a[0].shape, order="F") for x in initial],
+            t,
+            independent,
+        )
+        return np.stack([x.ravel(order="F") for x in values])
+
+    res = Jet.pack(propagate(ops, False))
     evaljet = Jet.pack([x.ravel(order="F") for x in ev.a])
     out = (res * evaljet).sum()
     if method != "full":
-        out = out - (Jet.pack(_jet_action(refs, RING, initial, t)) * evaljet).sum()
+        out = out - (Jet.pack(propagate(refs, True)) * evaljet).sum()
         C = t * j
         for i in range(2):
             H0 = mat([[b[i], c[i]], [-alpha[i], 0]])

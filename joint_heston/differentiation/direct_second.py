@@ -3,6 +3,8 @@ Gaussian jump translation includes the distributional derivative of the
 piecewise-smooth trial basis at zero. No Fourier or finite differences.
 """
 
+from dataclasses import replace
+
 import numpy as np
 
 from ..contracts import Option
@@ -20,9 +22,10 @@ def translation_second(log, y):
     # f'' = classical half-line derivative + jump(f') delta_0.
     n = log.n
     s = np.sqrt(log.scale)
-    jump = np.r_[np.full(n, s), np.full(n, -s)] @ log.raw_D @ log.T
-    return log.T.T @ log.raw_translate(y) @ log.raw_D @ log.raw_D @ log.T + np.outer(
-        log.values(-y), jump
+    jump = log.raw_derivative(np.r_[np.full(n, s), np.full(n, -s)], transpose=True)
+    second = log.raw_derivative(log.raw_derivative(log.T))
+    return log.T.T @ log.raw_translate(y) @ second + np.outer(
+        log.values(-y), jump @ log.T
     )
 
 
@@ -89,6 +92,10 @@ def direct_second(pricer, o, S, v, direction_x, direction_y=None):
     e = d if direction_y is None else np.asarray(direction_y, float)
     if d.shape != (19,) or e.shape != (19,) or not np.isfinite([d, e]).all():
         raise ValueError("Expected natural coordinate directions")
+    if pricer._parity(o):
+        # Parity offset S exp(-qT) - K exp(-rT) is constant in these coordinates.
+        put = direct_second(pricer, replace(o, kind="put"), S, v, d, e)
+        return replace(put, value=put.value + pricer.parity_offset(o, S))
     stock, fun, left, right = pricer._payoff(o)
     s0 = pricer.solver(stock)
     if o.maturity == 0:

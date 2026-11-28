@@ -39,7 +39,7 @@ def taylor_action(pairs, initial, t, nonzero, operator, base_trace):
 
         def action(x, adj=False):
             values = x.reshape(len(active), n, -1)
-            out = np.zeros_like(values)
+            out = np.zeros(values.shape, np.result_type(values, complex))
             for k, i, j in edges:
                 if adj:
                     out[j] += blocks[i].rmatmat(values[k])

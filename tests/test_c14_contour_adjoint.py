@@ -145,3 +145,79 @@ def test_storage_guard_preserves_selected_directional_likelihood():
     actual = action(vector)
     assert cal.last_contour_adjoint["method"] == "directional_fallback"
     np.testing.assert_allclose(actual, cal.hessian_vector(vector, free=names))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("t", [2.0, 6.0])
+def test_substepped_forward_adjoint_matches_dense_affine_block(mixed, t):
+    """Discrete adjoint through a forward contour that had to subdivide time."""
+    from joint_heston.numerics.structured_exponential import contour_action
+    from joint_heston.workflow.contour_adjoint import _Field
+
+    rng = np.random.default_rng(917)
+    g = RealGenerator(Engine(benchmark(), (1, 2)), LogLaguerre(3), "Q")
+    size, count, columns = g.size, 6, 2
+    terminal = rng.normal(size=(size, columns))
+    sources = rng.normal(size=(count, size, columns))
+    w, wd = rng.normal(size=(2, size, columns))
+    ops = [None] + [
+        Tensor3(g.shape, [(0.03, tuple(rng.normal(size=(n, n)) for n in g.shape))])
+        for _ in range(count - 1)
+    ]
+    c = 2 if mixed else 1
+    field = object.__new__(_Field)
+    field.G, field.time, field.terminal = g.canonical, t, terminal
+    field.ops, field.sources = ops, sources
+    seed = np.zeros((c, size, columns))
+    seed[0] = terminal
+    # A narrow parabola forces the forward rule to subdivide time.
+    field.values, field.forward_report = contour_action(
+        g.canonical,
+        t,
+        seed,
+        ops=ops[:c],
+        pairs=[[], [(1, 0)]][:c],
+        sources=sources[:c],
+        alpha=0.3,
+    )
+    assert field.forward_report.substeps > 1
+    field.weights = np.stack([w, wd][:c])
+    got, _ = field.contraction()
+
+    def block(i):
+        return slice(i * size, (i + 1) * size)
+
+    dimension = count * size + columns
+    matrix = np.zeros((dimension, dimension))
+    for k in range(count):
+        matrix[block(k), block(k)] = g.G.dense()
+        matrix[block(k), -columns:] = sources[k]
+        if k:
+            matrix[block(k), block(0)] = ops[k].dense()
+        if mixed and k in (3, 5):
+            matrix[block(k), block(1)] = ops[k - 1].dense()
+            matrix[block(k), block(k - 1)] = ops[1].dense()
+    full = np.zeros((count, size, columns))
+    full[0] = terminal
+    seed = np.vstack([full.reshape(-1, columns), np.eye(columns)])
+    value = (expm(t * matrix) @ seed)[:-columns].reshape(count, size, columns)
+    if mixed:
+        expected = [np.vdot(w, value[i + 1]) + np.vdot(wd, value[i]) for i in (2, 4)]
+    else:
+        expected = [np.vdot(w, value[i]) for i in range(1, count)]
+    np.testing.assert_allclose(
+        got, expected, rtol=1e-11, atol=1e-11 * abs(np.asarray(expected)).max()
+    )
+
+
+def test_replayed_adjoint_gradient_is_accepted_and_matches_analytic():
+    """The replay must certify only solve error, not re-charge the forward's
+    discretization against |g| (which rejected accurate gradients near optima)."""
+    from examples.benchmark_performance_v09 import FREE
+    from joint_heston.workflow.joint_curvature import analytic_joint_jacobian
+
+    cal = joint()
+    grad = cal.contour_adjoint_gradient(free=FREE)
+    assert cal.last_contour_adjoint["method"] == "contour_adjoint"
+    exact = analytic_joint_jacobian(cal, cal.model, None, FREE)[2]
+    np.testing.assert_allclose(grad, exact, rtol=1e-7, atol=1e-8)

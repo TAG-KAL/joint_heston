@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.integrate import quad
 
 from .model import coefficients, state
 
@@ -26,21 +25,29 @@ def boundary(P):
 
 
 def riccati_horizon(a, b, c, p):
-    """First real positive explosion time of scalar autonomous Riccati; a>0."""
+    """First real positive explosion time of D' = a D^2 + b D + c, D(0) = p, a > 0.
+
+    C.11.8a / C.11.6k in closed form: tau = int_p^inf dx / (a x^2 + b x + c) when the
+    quadratic is positive on [p, inf); otherwise the path meets an equilibrium.
+    """
     disc = b * b - 4 * a * c
+    eps = 8 * np.finfo(float).eps
+    if abs(disc) <= eps * max(b * b, abs(4 * a * c)):
+        disc = 0.0  # double root up to rounding
+    y = 2 * a * p + b  # positive and larger than sqrt(disc) past the upper root
     if disc >= 0:
-        # stable larger root; equilibrium or any initial point below upper root cannot explode upward
-        upper = (-b + np.sqrt(disc)) / (2 * a)
-        if p <= upper:
+        delta = np.sqrt(disc)
+        rhs = a * p * p + b * p + c
+        # The path stays below the upper equilibrium, decreases towards it, or
+        # starts on it up to rounding.
+        if y <= delta or rhs <= eps * (a * p * p + abs(b * p) + abs(c)):
             return np.inf
-    # if no real roots or starting above upper root, integrate positive reciprocal
-    if p < 0:
-        val = quad(lambda x: 1 / (a * x * x + b * x + c), p, 0, epsabs=1e-11)[0]
-        return (
-            val
-            + quad(lambda x: 1 / (a * x * x + b * x + c), 0, np.inf, epsabs=1e-11)[0]
-        )
-    return quad(lambda x: 1 / (a * x * x + b * x + c), p, np.inf, epsabs=1e-11)[0]
+        if delta == 0:
+            return 2 / y
+        # log((y + delta) / (y - delta)) / delta, with y - delta in cancellation-free form.
+        return np.log1p(2 * delta * (y + delta) / (4 * a * rhs)) / delta
+    q = np.sqrt(-disc)
+    return 2 * np.arctan2(q, y) / q
 
 
 def certify(P, A, tau, v):

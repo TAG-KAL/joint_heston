@@ -23,9 +23,14 @@ class ContourDiagnostics:
     rule: str = "nested"
     quadrature_estimate: float = 0.0
     node_evaluations: int = 0
+    substeps: int = 1
 
 
 def _operator_bound(op):
+    # Operators that are not plain Kronecker sums can supply their own bound.
+    bound = getattr(op, "norm_bound", None)
+    if bound is not None:
+        return bound
     return sum(
         abs(c) * np.prod([np.linalg.norm(a, 2) for a in factors])
         for c, factors in op.terms
@@ -52,6 +57,8 @@ def contour_derivatives(
     optional time-independent sources. The zero terminal key gives the column
     shape (native state,) or (native state, RHS). Missing derivatives are zero.
     G supplies the base generator. Return (requested derivatives, diagnostics).
+    With complex_operator=True (complex generators such as the variance
+    contour) the terminal and source columns may be complex.
     """
     requested = tuple(dict.fromkeys(tuple(index) for index in indices))
     if not requested or not requested[0]:
@@ -80,11 +87,15 @@ def contour_derivatives(
     if base.ndim not in (1, 2) or base.shape[0] != G.shape[0] or not base.size:
         raise ValueError("Invalid base terminal dimensions")
 
+    complex_data = controls.get("complex_operator", False)
+
     def pack(mapping):
-        table = np.zeros((len(ordered), *base.shape))
+        table = np.zeros(
+            (len(ordered), *base.shape), complex if complex_data else float
+        )
         for index in closure.intersection(mapping):
             array = np.asarray(mapping[index])
-            if array.shape != base.shape or not np.isrealobj(array):
+            if array.shape != base.shape or not (complex_data or np.isrealobj(array)):
                 raise ValueError(
                     "Derivative columns must match the real base terminal shape"
                 )
@@ -129,6 +140,8 @@ def contour_action(
     max_intervals=128,
     rule="nested",
     extent=None,
+    complex_operator=False,
+    max_substeps=64,
 ):
     """Apply exp(time G), optionally with constant sources and Taylor coupling.
 
@@ -137,6 +150,18 @@ def contour_action(
     Gauss–Kronrod error estimate are quadrature diagnostics. An explicit
     half-contour extent must meet the same tail budget as an automatic one.
     Node evaluations count actual shifted-system requests, including retries.
+    Set complex_operator for complex native generators or terminal data.
+    This evaluates both contour halves without assuming conjugate symmetry.
+
+    When time*G fails the parabolic enclosure, the semigroup property
+    x(t) = Phi_{t/m}^m(x0) of the autonomous affine, Taylor-coupled system is
+    used with m = 2, 4, ... <= max_substeps equal substeps. All substeps share
+    one quadrature rule (alpha, extent and half_intervals in the diagnostics
+    describe that per-substep rule; for rule="adaptive" the largest count).
+    Each substep's local error bound is propagated to the final time with a
+    logarithmic-norm and coupling-norm majorant, and the sum must meet the
+    original per-column tolerance. The diagnostics' error fields hold these
+    propagated sums.
     """
     initial = np.asarray(initial)
     if (
@@ -153,7 +178,9 @@ def contour_action(
     ):
         raise ValueError("Invalid contour action dimensions or controls")
     sources = None if sources is None else np.broadcast_to(sources, initial.shape)
-    if not np.isrealobj(initial) or not np.isrealobj(sources):
+    if not complex_operator and (
+        not np.isrealobj(initial) or not np.isrealobj(sources)
+    ):
         raise ValueError("Contour quadrature uses real native input and source columns")
     if not np.isfinite(initial).all() or (
         sources is not None and not np.isfinite(sources).all()
@@ -184,13 +211,156 @@ def contour_action(
         ):
             raise ValueError("Expected lower triangular Taylor coupling")
         pairs = [[term for term in ps if ops[term[0]].groups] for ps in pairs]
+    if not isinstance(max_substeps, Integral) or max_substeps < 1:
+        raise ValueError("max_substeps must be a positive integer")
     if time == 0:
         return initial.copy(), ContourDiagnostics(
             0, alpha, 0.0, 0.0, 0.0, 0.0, 0.0, rule
         )
+    substeps = 1
     beta = G.enclosure(time, alpha)
-    if not np.isfinite(beta) or beta >= alpha:
-        raise ArithmeticError("Parabolic contour failed the numerical-range enclosure")
+    while not np.isfinite(beta) or beta >= alpha:
+        if 2 * substeps > max_substeps:
+            raise ArithmeticError(
+                "Parabolic contour failed the numerical-range enclosure"
+            )
+        substeps *= 2
+        beta = G.enclosure(time / substeps, alpha)
+    controls = {
+        "adjoint": adjoint,
+        "sources": sources,
+        "ops": ops,
+        "pairs": pairs,
+        "rtol": rtol,
+        "atol": atol,
+        "alpha": alpha,
+        "max_intervals": max_intervals,
+        "rule": rule,
+        "extent": extent,
+        "complex_operator": complex_operator,
+    }
+    if substeps == 1:
+        value, diagnostics, _ = _contour_step(G, time, beta, initial, **controls)
+        return value, diagnostics
+    return _contour_substeps(G, time, substeps, beta, initial, controls)
+
+
+def _coupling_majorant(ops, pairs):
+    """Nonnegative lower triangular norms of the Taylor coupling per unit time."""
+    C = np.zeros((len(pairs), len(pairs)))
+    for k, ps in enumerate(pairs):
+        for i, j, weight in ps:
+            C[k, j] += weight * _operator_bound(ops[i])
+    return C
+
+
+def _contour_substeps(G, time, substeps, beta, initial, controls):
+    """Compose equal contour substeps of an autonomous affine system.
+
+    The local error e_s of substep s evolves by the exact flow of the
+    remaining (substeps-1-s) steps. Variation of constants on the block
+    triangular Taylor system bounds the component norms of that flow by
+    exp(omega*r)*expm(r*C), where omega bounds the logarithmic norm of dt*G
+    and C holds the coupling operator norms times dt. Every substep is
+    finally accepted with one shared quadrature rule.
+    """
+    dt = time / substeps
+    log_norm = getattr(G, "log_norm", None)
+    # beta(alpha) >= sup Re W(dt G) for any alpha. A large alpha leaves
+    # only the logarithmic norm plus a negligible skew contribution.
+    omega = log_norm(dt) if log_norm is not None else G.enclosure(dt, 1e8)
+    if not np.isfinite(omega):
+        raise ArithmeticError("Unusable logarithmic norm bound for contour substeps")
+    C = dt * _coupling_majorant(controls["ops"], controls["pairs"])
+    # transfer[r] bounds the component-wise norms of the flow over r substeps.
+    transfer = [np.exp(omega * r) * expm(r * C) for r in range(substeps)]
+    gain = substeps * max(1.0, max(T.sum(axis=1).max() for T in transfer))
+    rtol, atol, rule = controls["rtol"], controls["atol"], controls["rule"]
+    tiny = np.finfo(float).tiny
+    # Local errors are usually far below their budgets. Start from an even
+    # split and tighten by the propagation gain only when the final check fails.
+    tolerances = (atol / substeps, rtol / substeps)
+    shared_extent, first = controls["extent"], None
+
+    for _ in range(4 + 2 * int(np.log2(controls["max_intervals"]))):
+        value, total, accepted = initial, 0.0, []
+        try:
+            for s in range(substeps):
+                step = dict(controls, extent=shared_extent)
+                step["atol"], step["rtol"] = tolerances
+                value, diagnostics, error = _contour_step(
+                    G, dt, beta, value, first_intervals=first, **step
+                )
+                accepted.append(diagnostics)
+                total = total + transfer[substeps - 1 - s] @ error
+        except ArithmeticError:
+            if shared_extent is None or controls["extent"] is not None:
+                raise
+            # A shared extent missed a later substep's tail budget.
+            shared_extent, first = None, None
+            continue
+        extents = {d.extent for d in accepted}
+        counts = {d.half_intervals for d in accepted}
+        if rule == "nested" and (len(extents) > 1 or len(counts) > 1):
+            # Replay every substep with the largest accepted rule.
+            shared_extent, first = max(extents), max(counts) // 2
+            continue
+        budget = atol + rtol * _column_norms(value)
+        if np.all(total <= budget):
+            weights = [transfer[substeps - 1 - s].max() for s in range(substeps)]
+            fields = {
+                field: float(
+                    sum(w * getattr(d, field) for w, d in zip(weights, accepted))
+                )
+                for field in (
+                    "tail_bound",
+                    "solve_bound",
+                    "refinement_change",
+                    "quadrature_estimate",
+                )
+            }
+            return value, ContourDiagnostics(
+                max(counts),
+                controls["alpha"],
+                beta,
+                max(extents),
+                rule=rule,
+                node_evaluations=sum(d.node_evaluations for d in accepted),
+                substeps=substeps,
+                **fields,
+            )
+        # Relative tolerances of intermediate states can exceed the final
+        # relative budget. Retry with an absolute share of that budget.
+        tightened = (max(budget.min() / gain, tiny), tiny)
+        if tightened[0] >= tolerances[0] and tolerances[1] == tiny:
+            break
+        tolerances = tightened
+    raise ArithmeticError(
+        "Contour substeps did not meet the propagated per-column tolerance"
+    )
+
+
+def _contour_step(
+    G,
+    time,
+    beta,
+    initial,
+    *,
+    adjoint,
+    sources,
+    ops,
+    pairs,
+    rtol,
+    atol,
+    alpha,
+    max_intervals,
+    rule,
+    extent,
+    complex_operator,
+    first_intervals=None,
+):
+    """One contour quadrature; also returns per-(component, RHS) error bounds."""
+    first_intervals = 8 if first_intervals is None else max(1, first_intervals)
     gap = alpha - beta
     bounds = {
         i: time * _operator_bound(ops[i]) for i in {i for ps in pairs for i, _, _ in ps}
@@ -234,29 +404,59 @@ def contour_action(
     solve_rtol = 5e-14
     refined_solve_rtol = 5e-15
 
-    def node(u):
+    # Components on one dependency level of the Taylor hierarchy share a
+    # single multiple-RHS shifted solve (C.13.18-19). Residuals stay per column.
+    levels = []
+    for ps in pairs:
+        levels.append(1 + max((levels[j] for _, j, _ in ps), default=-1))
+    groups = [
+        [k for k, level in enumerate(levels) if level == depth]
+        for depth in range(max(levels) + 1)
+    ]
+    width = initial.shape[-1]
+
+    def shifted_node(u):
         nonlocal node_evaluations
         node_evaluations += 1
         shift = alpha * (1 + 1j * u) ** 2
         weight = np.exp(shift) * 2 * alpha * (1 + 1j * u) / np.pi
         R = G.shifted(shift, time, adjoint)
-        values, errors = [], []
+        values, errors = [None] * len(pairs), [None] * len(pairs)
         distance_inv = np.hypot(1, u) / gap
         native = {}
-        for k, ps in enumerate(pairs):
-            b = B[k].copy() if F is None else B[k] + time / shift * F[k]
-            error = np.zeros(initial.shape[-1])
-            for i, j, multiplicity in ps:
-                if j not in native:
-                    native[j] = G.native(values[j])
-                b += (time * multiplicity) * G.modes(
-                    ops[i].batch_action(native[j], adjoint)
-                )
-                error += multiplicity * bounds[i] * errors[j]
-            value, residual = R.solve_modes(b, rtol=solve_rtol)
-            values.append(value)
-            errors.append(distance_inv * (residual + error))
+        for group in groups:
+            rhs, coupling = [], []
+            for k in group:
+                b = B[k].copy() if F is None else B[k] + time / shift * F[k]
+                error = np.zeros(width)
+                for i, j, multiplicity in pairs[k]:
+                    if j not in native:
+                        native[j] = G.native(values[j])
+                    b += (time * multiplicity) * G.modes(
+                        ops[i].batch_action(native[j], adjoint)
+                    )
+                    error += multiplicity * bounds[i] * errors[j]
+                rhs.append(b)
+                coupling.append(error)
+            stacked = rhs[0] if len(rhs) == 1 else np.concatenate(rhs, axis=-1)
+            value, residual = R.solve_modes(stacked, rtol=solve_rtol)
+            for slot, k in enumerate(group):
+                columns = slice(slot * width, (slot + 1) * width)
+                values[k] = value[..., columns]
+                errors[k] = distance_inv * (residual[columns] + coupling[slot])
         return weight * np.array(values), abs(weight) * np.array(errors)
+
+    def node(u):
+        upper, error = shifted_node(u)
+        if not complex_operator or u == 0:
+            return upper, error
+        # The weight above includes the factor of two for the half contour.
+        lower, lower_error = shifted_node(-u)
+        return (upper + lower) / 2, (error + lower_error) / 2
+
+    def native_values(values):
+        native = np.stack([G.native(x) for x in values])
+        return native if complex_operator else native.real
 
     if rule == "adaptive":
         # Normalize columns separately so a large terminal direction cannot
@@ -266,7 +466,7 @@ def contour_action(
 
         def integrand(u):
             y, e = node(u)
-            native = np.stack([G.native(x).real for x in y])
+            native = native_values(y)
             return np.concatenate((native, e[:, None, :]), axis=1) / scales[:, None, :]
 
         def column_norm(x):
@@ -290,17 +490,21 @@ def contour_action(
             quadrature = estimate * scales
             budget = atol + rtol * _column_norms(value)
             if info.success and np.all(tail_error + residual + quadrature <= budget):
-                return value, ContourDiagnostics(
-                    len(info.intervals),
-                    alpha,
-                    beta,
-                    extent,
-                    float(tail_error.max()),
-                    float(residual.max()),
-                    0.0,
-                    rule,
-                    float(quadrature.max()),
-                    node_evaluations,
+                return (
+                    value,
+                    ContourDiagnostics(
+                        len(info.intervals),
+                        alpha,
+                        beta,
+                        extent,
+                        float(tail_error.max()),
+                        float(residual.max()),
+                        0.0,
+                        rule,
+                        float(quadrature.max()),
+                        node_evaluations,
+                    ),
+                    tail_error + residual + quadrature,
                 )
             if np.any(residual > budget - tail_error - quadrature):
                 solve_rtol = refined_solve_rtol
@@ -310,7 +514,7 @@ def contour_action(
         )
 
     last = None
-    intervals = 8
+    intervals = first_intervals
     total = error = None
     while intervals <= max_intervals:
         h = extent / intervals
@@ -330,21 +534,31 @@ def contour_action(
                 y, e = node(h * j)
                 total += h * y
                 error += h * e
-        value = np.array([G.native(x).real for x in total])
+        value = native_values(total)
         if last is not None:
             change = _column_norms(value - last)
             budget = atol + rtol * _column_norms(value)
             if np.all(tail_error + error + change <= budget):
-                return value, ContourDiagnostics(
-                    intervals,
-                    alpha,
-                    beta,
-                    extent,
-                    float(tail_error.max()),
-                    float(error.max()),
-                    float(change.max()),
-                    node_evaluations=node_evaluations,
+                return (
+                    value,
+                    ContourDiagnostics(
+                        intervals,
+                        alpha,
+                        beta,
+                        extent,
+                        float(tail_error.max()),
+                        float(error.max()),
+                        float(change.max()),
+                        node_evaluations=node_evaluations,
+                    ),
+                    tail_error + error + change,
                 )
+            if solve_rtol == refined_solve_rtol and np.any(
+                tail_error + error > 2 * budget
+            ):
+                # The integrated residual bound is nearly mesh independent, so
+                # refining the quadrature further cannot meet this budget.
+                break
             if solve_rtol > refined_solve_rtol and np.all(
                 tail_error + change <= budget
             ):
@@ -352,7 +566,7 @@ def contour_action(
                 # Recompute the nodes using their cached factors and a tighter solve.
                 solve_rtol = refined_solve_rtol
                 last = total = error = None
-                intervals = 8
+                intervals = first_intervals
                 continue
         last = value
         intervals *= 2
@@ -392,7 +606,17 @@ def _arnoldi_estimate(basis, derivatives, initial_norm, log_bound):
 
 
 def _krylov_step(
-    G, time, column, forcing, adjoint, beta, solver, max_dimension, atol, rtol
+    G,
+    time,
+    column,
+    forcing,
+    adjoint,
+    beta,
+    solver,
+    max_dimension,
+    atol,
+    rtol,
+    complex_operator=True,
 ):
     # Balance the auxiliary coordinate of the constant source. The
     # off-diagonal column in the unit-time augmented generator has norm 1.
@@ -424,7 +648,12 @@ def _krylov_step(
                 u + (scaled_force * v[-1] / solver.shift if affine else 0)
             )
             w = np.r_[solved, v[-1] / solver.shift] if affine else solved
-            if not (np.iscomplexobj(column) or np.iscomplexobj(forcing)):
+            # A real generator with a real shift keeps a real basis for
+            # real data. A complex generator maps real data to complex
+            # vectors, so the imaginary part must be retained.
+            if not (
+                complex_operator or np.iscomplexobj(column) or np.iscomplexobj(forcing)
+            ):
                 w = w.real
             original_length = np.linalg.norm(w)
             for _ in range(2):
@@ -456,13 +685,18 @@ def krylov_action(
     atol=1e-13,
     max_dimension=64,
     max_substeps=64,
+    complex_operator=None,
 ):
     """Shift-and-invert Arnoldi with residual-controlled time subdivision.
 
     Each right-hand side restarts independently on a finer uniform time mesh
     when its basis is exhausted. The sum of the propagated local error bounds
     must satisfy the original column tolerance at the final time.
+    complex_operator=None reads G.complex_operator (default False). Only a
+    real generator may keep a real Arnoldi basis for real data.
     """
+    if complex_operator is None:
+        complex_operator = bool(getattr(G, "complex_operator", False))
     B = np.asarray(B)
     if (
         not np.isfinite([time, rtol, atol]).all()
@@ -522,6 +756,7 @@ def krylov_action(
                         max_dimension,
                         step_atol,
                         step_rtol,
+                        complex_operator,
                     )
                     error = np.exp(growth) * error + local_error
                 budget = atol + rtol * norm(value, check_finite=False)

@@ -64,7 +64,7 @@ class AdaptiveEngine:
             self._engines[key] = Engine(self.params, *key)
         return self._engines[key]
 
-    def transform(self, args, tau, v, method="triangular"):
+    def transform(self, args, tau, v, method="triangular", *, backend=None):
         if method == "reduced":
             raise ValueError(
                 "Use trained finite compression interface for reduced mode"
@@ -75,7 +75,7 @@ class AdaptiveEngine:
         diff = np.inf
         for n in self.cutoffs:
             E = self.engine(n)
-            res = E.evaluate(args, tau, v, method)
+            res = E.evaluate(args, tau, v, method, backend=backend)
             x = res.value
             tol = self.atol + self.rtol * abs(x)
             diff = abs(x - prev) if prev is not None else np.inf
@@ -88,7 +88,7 @@ class AdaptiveEngine:
         if args.omega not in (0, 1) and self.params.premium != 0:
             q = (
                 self.engine(n, 2 * self.density_nodes)
-                .evaluate(args, tau, v, method)
+                .evaluate(args, tau, v, method, backend=backend)
                 .value
             )
             dd = abs(q - x)

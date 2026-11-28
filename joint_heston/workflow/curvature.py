@@ -18,7 +18,9 @@ class Curvature:
     notes: str
 
 
-def calibration_curvature(calibration, P=None, free=None, method="auto", step=1e-4):
+def calibration_curvature(
+    calibration, P=None, free=None, method="auto", step=1e-4, base_loss=None
+):
     """Exact finite static European objective Hessian; general joint objective
     uses Richardson differences of matching finite gradients. No Fisher claim.
     """
@@ -42,7 +44,9 @@ def calibration_curvature(calibration, P=None, free=None, method="auto", step=1e
         from .joint_curvature import analytic_joint_curvature, supported
 
         if analytic:
-            return analytic_joint_curvature(calibration, P, names, european=True)
+            return analytic_joint_curvature(
+                calibration, P, names, european=True, base_loss=base_loss
+            )
         allquotes = list(qs) + [
             q for Q in calibration.data.concurrent_quotes.values() for q in Q
         ]
@@ -53,7 +57,7 @@ def calibration_curvature(calibration, P=None, free=None, method="auto", step=1e
             or calibration.filter_method in ("positive_grid", "guarded_grid")
             and calibration.filter_settings.get("variance_nodes") is not None
         ) and all(supported(q) for q in allquotes):
-            return analytic_joint_curvature(calibration, P, names)
+            return analytic_joint_curvature(calibration, P, names, base_loss=base_loss)
         if method == "analytic":
             raise NotImplementedError(
                 "Unsupported quote or filter for analytic joint Hessian"

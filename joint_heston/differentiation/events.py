@@ -3,6 +3,8 @@ At an exercise tie the active-set derivative is a directional convention;
 classical differentiability is not guaranteed. r,q and event times fixed.
 """
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
@@ -26,8 +28,6 @@ def event_sensitivity(pricer, c, S, v, direction):
     if not isinstance(o, Option):
         raise TypeError("Expected Option or Barrier")
     if barrier and barrier.knock == "in":
-        from dataclasses import replace
-
         a = event_sensitivity(pricer, o, S, v, d)
         b = event_sensitivity(pricer, replace(barrier, knock="out"), S, v, d)
         return Sensitivity(
@@ -35,6 +35,15 @@ def event_sensitivity(pricer, c, S, v, direction):
             a.derivative - b.derivative,
             "direct event",
             "analytic event tangent, in/out parity",
+        )
+    if barrier is None and pricer._parity(o):
+        # Match pricing: call = put + offset constant in natural coordinates.
+        put = event_sensitivity(pricer, replace(o, kind="put"), S, v, d)
+        return Sensitivity(
+            put.value + pricer.parity_offset(o, S),
+            put.derivative,
+            put.method,
+            put.differentiation + ", put-call parity",
         )
     stock, fun, left, right = pricer._payoff(o)
     scale = S if stock else o.strike if o.payoff == "vanilla" else o.cash

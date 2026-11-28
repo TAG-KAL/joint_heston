@@ -3,6 +3,8 @@ All dates, price levels, truncation and quadrature settings are held fixed.
 No differentiation of an exercise active set; exercise-bearing barriers rejected.
 """
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.special import roots_legendre
 
@@ -76,6 +78,13 @@ def discrete_barrier_jet(pricer, c, S, V, d, e, mixed=None, cache=None):
     def vanilla():
         if o.maturity == 0:
             return Jet(np.full(len(V.v), scale * float(fun(np.asarray(x)))))
+        if pricer.options._parity(o):
+            # Match pricing: call = put + offset constant in natural coordinates.
+            put = replace(o, kind="put")
+            ps, pf, pl, pr = pricer.options._payoff(put)
+            return put.strike * val(
+                ps, pf, pl, pr, (), None, None, (put.kind, put.payoff)
+            ) + pricer.options.parity_offset(o, S)
         return scale * val(stock, fun, l, r, (), None, None, (o.kind, o.payoff))
 
     if hit:

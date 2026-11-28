@@ -26,7 +26,7 @@
 | IV.A | [`04a_information_optimal_observation_design.md`](04a_information_optimal_observation_design.md) | Supplement: information-optimal observable statistics and calibration design | Exact CFs/LRVs of overlapping patterns, efficient GMM information, nuisance profiling, design selection, benchmark | ✅ |
 | IV.B | [`04b_additional_estimating_equations.md`](04b_additional_estimating_equations.md) | Additional estimating equations and structural identification | Fundamental-only correlations, unequal-duration $V,L$ curves, gamma-shape and jump equations, instruments | ✅ |
 | V | [`05_filtering_likelihood_numerical_methods.md`](05_filtering_likelihood_numerical_methods.md) | Filtering, likelihood and numerical methods | Exact filter, Laguerre/Bessel/grid filters, smoothing, adjoint scores, conditional estimating equations, numerics | ✅ |
-| C.1 | [`correlated/c1_first_order_score.md`](correlated/c1_first_order_score.md) | Correlated extension: first-order correlation score | Cross-factor correlations $(a,b,c_{12},c_{21})$, non-affinity, tilted gamma law, closed-form score at independence, second-moment blindness | ✅ |
+| C.1 | [`correlated/c1_first_order_score.md`](../correlated/c1_first_order_score.md) | Correlated extension: first-order correlation score | Cross-factor correlations $(a,b,c_{12},c_{21})$, non-affinity, tilted gamma law, closed-form score at independence, second-moment blindness | ✅ |
 | VI | `06_…` | Numerical recovery studies and validation | Recovery experiments, atlas §16 ledger, multi-truth validation | 🛠 |
 
 ---

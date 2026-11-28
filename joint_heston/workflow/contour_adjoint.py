@@ -1,6 +1,7 @@
 """Scalar loss adjoints for direct observation kernels and European payoff groups."""
 
 from collections import Counter
+from dataclasses import replace
 
 import numpy as np
 
@@ -46,6 +47,9 @@ class _Field:
 
     def contraction(self):
         mixed = len(self.values) == 2
+        steps = getattr(self.forward_report, "substeps", 1)
+        if steps > 1:
+            return self._substep_contraction(steps, mixed)
         grad, hvp, report = contour_adjoint(
             self.G,
             self.time,
@@ -54,8 +58,61 @@ class _Field:
             self.ops,
             sources=self.sources,
             weight_direction=self.weights[1] if mixed else None,
+            rule=self.forward_report,
         )
         return hvp if mixed else grad, report
+
+    def _substep_contraction(self, steps, mixed):
+        """Discrete adjoint through the forward's m equal substeps.
+
+        Forward y_j = E y_{j-1} + s_h with E = exp(hG). The derivative of
+        w^T y_m is sum_j w_j^T (dE y_{j-1} + ds_h) with w_{j-1} = E^T w_j, and
+        each term is a single-substep contraction. For an HVP, the forward
+        states carry their d-tangent and the cotangents (w, w_d) propagate
+        backward as a Taylor pair, which supplies (dE)^T w_j through the
+        d-direction operator.
+        """
+        h = self.time / steps
+        count = 2 if mixed else 1
+        ops, pairs = self.ops[:count], [[], [(1, 0)]][:count]
+        sources = None if self.sources is None else self.sources[:count]
+        seed = np.zeros((count, *self.terminal.shape[-2:]))
+        seed[0] = self.terminal if self.terminal.ndim == 2 else self.terminal[0]
+        if mixed and self.terminal.ndim == 3:
+            seed[1] = self.terminal[1]
+        states = [seed]
+        for _ in range(steps - 1):
+            states.append(
+                contour_action(
+                    self.G, h, states[-1], ops=ops, pairs=pairs, sources=sources
+                )[0]
+            )
+        cotangents = [None] * steps
+        cotangents[-1] = self.weights[:count]
+        for j in range(steps - 1, 0, -1):
+            cotangents[j - 1] = contour_action(
+                self.G, h, cotangents[j], adjoint=True, ops=ops, pairs=pairs
+            )[0]
+        rule = replace(self.forward_report, substeps=1)
+        total, report = 0.0, None
+        for j in range(steps):
+            if j == 0:
+                terminal = self.terminal
+            else:
+                terminal = np.zeros((len(self.ops), *seed.shape[1:]))
+                terminal[: len(states[j])] = states[j]
+            grad, hvp, report = contour_adjoint(
+                self.G,
+                h,
+                terminal,
+                cotangents[j][0],
+                self.ops,
+                sources=self.sources,
+                weight_direction=cotangents[j][1] if mixed else None,
+                rule=rule,
+            )
+            total = total + (hvp if mixed else grad)
+        return total, replace(report, substeps=steps)
 
 
 class _LikelihoodTape:
@@ -72,6 +129,9 @@ class _LikelihoodTape:
         c = quote.contract
         if not isinstance(c, Option) or not c.maturity:
             return
+        if self.options._parity(c):
+            # The parity offset is constant; the put field carries the weight.
+            c = replace(c, kind="put")
         stock, _, _, _ = self.options._payoff(c)
         key = (c.kind, c.payoff, c.maturity)
         field, column = self.quotes[key]
@@ -185,8 +245,13 @@ def _ineligible(cal, context, mixed):
     return None
 
 
-def contour_adjoint_operator(cal, P, free, base_loss=None):
-    """Prepare one calibration point for a gradient and repeated Hessian actions."""
+def contour_adjoint_operator(cal, P, free, base_loss=None, base=None):
+    """Prepare one calibration point for a gradient and repeated Hessian actions.
+
+    ``base`` is the finite Evaluation already computed at P (or ``base_loss``
+    its loss). The directional fallback reuses it and this point's engine,
+    pricer and filter caches rather than re-running the forward objective.
+    """
     chart = cal.chart
     x = chart.encode(P)
     names = tuple(chart.names if free is None else free)
@@ -194,7 +259,12 @@ def contour_adjoint_operator(cal, P, free, base_loss=None):
         raise ValueError("Select distinct free coordinates")
     columns = np.eye(len(x))[[chart.names.index(k) for k in names]]
     context = _pricing_context(cal, P)
-    base = cal.evaluate(P).loss if base_loss is None else base_loss
+    evaluation = base
+    if base_loss is None:
+        if evaluation is None:
+            evaluation = cal.evaluate(P)
+        base_loss = evaluation.loss
+    base = base_loss
 
     def apply(direction=None):
         mixed = direction is not None
@@ -260,7 +330,11 @@ def contour_adjoint_operator(cal, P, free, base_loss=None):
             "reports": (),
         }
         if mixed:
-            return hessian_vector_operator(cal, P, names, base_loss=base)(direction)
-        return analytic_joint_jacobian(cal, P, free=names)[2]
+            return hessian_vector_operator(
+                cal, P, names, base_loss=base, context=context
+            )(direction)
+        return analytic_joint_jacobian(
+            cal, P, x, names, base=evaluation, context=context
+        )[2]
 
     return apply

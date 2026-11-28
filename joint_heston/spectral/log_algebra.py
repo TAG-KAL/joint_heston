@@ -214,7 +214,11 @@ class LaguerreTranslation:
         return self.log.project_matrix(self.raw_matrix())
 
     def displacement(self):
-        """Return q,r,c with [Dx,J] = q r.T + c q.T in continuous coordinates."""
+        """Return q,r,c with [Dx,J] = q r.T + c q.T in continuous coordinates.
+
+        q is the boundary vector, r the row generator paired with q on the
+        left and c the column generator paired with q on the right.
+        """
         n = self.log.n
         lower, upper, bp, bm = self.blocks
         rows = np.cumsum(lower) + np.cumsum(upper)[::-1] - lower[0]
@@ -224,12 +228,12 @@ class LaguerreTranslation:
             return partial[n:] - partial[:-n]
 
         p, m = hankel_sums(bp), hankel_sums(bm)
-        right = np.r_[rows - m, p - rows[::-1]] / np.sqrt(2 * n)
-        left = np.r_[rows[::-1] - p, m - rows] / np.sqrt(2 * n)
+        column = np.r_[rows - m, p - rows[::-1]] / np.sqrt(2 * n)
+        row = np.r_[rows[::-1] - p, m - rows] / np.sqrt(2 * n)
         return (
             self.log.boundary_vector,
-            self.log.restrict(left),
-            self.log.restrict(right),
+            self.log.restrict(row),
+            self.log.restrict(column),
         )
 
     def cayley_diagonal(self):
@@ -254,8 +258,8 @@ class LaguerreTranslation:
     def cayley_matrix(self):
         """Reconstruct the off-diagonal jump coupling from displacement generators."""
         log = self.log
-        _, left, right = self.displacement()
-        q, r, c = log.boundary_modes, log.to_modes(left), log.to_modes(right)
+        _, row, column = self.displacement()
+        q, r, c = log.boundary_modes, log.to_modes(row), log.to_modes(column)
         diff = log.frequencies[:, None] - log.frequencies
         result = np.zeros((log.dim, log.dim), complex)
         np.divide(
@@ -546,15 +550,40 @@ def _banded_half(n, scale, mu, sigma, tol, derivatives):
         return _real_half(n, scale, mu, sigma, tol, derivatives)
 
 
-@lru_cache(maxsize=16)
+# Score results by law, so a later value-only request reuses their first column.
+_score_sequences = OrderedDict()
+
+
 def gaussian_sequences(
     n, scale, mu, sigma, method="real", tol=5e-13, *, derivatives=True
 ):
     """Return two read-only arrays with values and optional Gaussian score columns.
 
     With derivatives enabled the column order is value, mu, sigma, mu-mu,
-    mu-sigma and sigma-sigma. Value-only pricing requests one column.
+    mu-sigma and sigma-sigma. Value-only pricing requests one column and
+    reuses the value column of a cached score computation for the same law.
     """
+    key = (n, scale, mu, sigma, method, tol)
+    if not derivatives:
+        scores = _score_sequences.get(key)
+        if scores is not None:
+            return tuple(half[:, :1] for half in scores)
+        return _gaussian_sequences(*key, False)
+    result = _gaussian_sequences(*key, True)
+    _score_sequences[key] = result
+    _score_sequences.move_to_end(key)
+    while len(_score_sequences) > 16:
+        _score_sequences.popitem(last=False)
+    return result
+
+
+def _clear_gaussian_sequences():
+    _score_sequences.clear()
+    _gaussian_sequences.cache_clear()
+
+
+@lru_cache(maxsize=16)
+def _gaussian_sequences(n, scale, mu, sigma, method, tol, derivatives):
     if n < 1 or not np.isfinite(scale) or scale <= 0 or not (0 < tol < 1):
         raise ValueError("Invalid Laguerre basis or convergence tolerance")
     if not np.isfinite([mu, sigma]).all() or sigma <= 0:
@@ -576,3 +605,7 @@ def gaussian_sequences(
     plus.setflags(write=False)
     minus.setflags(write=False)
     return plus, minus
+
+
+gaussian_sequences.cache_clear = _clear_gaussian_sequences
+gaussian_sequences.cache_info = _gaussian_sequences.cache_info

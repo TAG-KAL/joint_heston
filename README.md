@@ -1,10 +1,10 @@
 # Joint P/Q Correlated Double Heston — v0.10
 
-Volume C.14 adds NumPy implementations of the Möbius and Laguerre recurrences, differentiated variance factors, a flexible matrix-free Woodbury solve, and scalar calibration adjoints. The trust-region optimizer can use an analytical Hessian-vector product in the selected chart coordinates. [C.14 numerical methods and usage](docs/derivations/c14_stable_recurrences.md).
+Volume C.14 adds NumPy implementations of the Möbius and Laguerre recurrences, differentiated variance factors, a flexible matrix-free Woodbury solve, and scalar calibration adjoints. The trust-region optimizer can use an analytical Hessian-vector product in the selected chart coordinates. [C.14 numerical methods and usage](docs/correlated/c14_stable_recurrences.md).
 
-Volume C.13 adds recurrence-based variance multiplication and sensitivities, structured two-factor variance resolvents, matrix-free Woodbury propagation, a guarded Gaussian recurrence and analytical Hessian-vector calibration. [C.13 formulas, APIs and reproduction commands](docs/derivations/c13_canonical_variance_resolvents.md).
+Volume C.13 adds recurrence-based variance multiplication and sensitivities, structured two-factor variance resolvents, matrix-free Woodbury propagation, a guarded Gaussian recurrence and analytical Hessian-vector calibration. [C.13 formulas, APIs and reproduction commands](docs/correlated/c13_canonical_variance_resolvents.md).
 
-Volume C.12 adds structured real-space propagation, Gaussian jump integration with analytical derivatives, and posterior-directed filtering. The direct solver accepts either a common variance cutoff or a pair, such as `Engine(params, n=(3, 7))`. Existing scalar configurations preserve their pricing conventions. [Algebra, solver controls and observation strategies](docs/derivations/c12_algebraic_laguerre_and_observations.md).
+Volume C.12 adds structured real-space propagation, Gaussian jump integration with analytical derivatives, and posterior-directed filtering. The direct solver accepts either a common variance cutoff or a pair, such as `Engine(params, n=(3, 7))`. Existing scalar configurations preserve their pricing conventions. [Algebra, solver controls and observation strategies](docs/correlated/c12_algebraic_laguerre_and_observations.md).
 
 The v0.9 optimizations run automatically. They group Kronecker terms, eliminate inactive derivative blocks, cache the finite density projection and share option-surface propagation across strikes. The v0.10 contour, integrated jump and directed observation methods are opt-in. [Numerical methods](docs/NUMERICAL_METHODS.md) · [Implementation coverage](docs/IMPLEMENTATION_STATUS.md).
 
@@ -21,13 +21,15 @@ To fit all 19 structural coordinates using simulated returns and option quotes w
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_c13_calibration --panel latent --backend taylor
 ```
 
-Reproduction commands for individual performance experiments are in the [C.12](docs/derivations/c12_algebraic_laguerre_and_observations.md) and [C.13](docs/derivations/c13_canonical_variance_resolvents.md) numerical notes.
+Reproduction commands for individual performance experiments are in the [C.12](docs/correlated/c12_algebraic_laguerre_and_observations.md) and [C.13](docs/correlated/c13_canonical_variance_resolvents.md) numerical notes.
 
 ## Fifteen-minute binary Asian with a perpetual hedge
 
 `BinaryAsian(strike=100, cash=1)` pays one dollar if the arithmetic mean of the final 60 one-second spot closes exceeds 100. The fixings are at seconds 841 through 900 after entry. A tie pays zero. The simulation uses a 365-day year.
 
 Run `python -m examples.binary_asian_perp` to price the claim under Q and size a static linear-perpetual hedge under the physical measure. The example holds one long binary, fits the hedge on simulated gains including funding, and reports expiry P&L dispersion on a second set of paths.
+
+Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_binary_asian` for pricing times, Monte Carlo standard errors, a finer Euler grid and held-out hedge results.
 
 ## New v0.8 interfaces
 
@@ -381,6 +383,28 @@ v = (0.028, 0.018)
 
 ## 2. Transforms and consistent differentiation
 
+Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_characteristic` to compare the four conditional log-return transform methods under P and Q. The benchmark reports fresh-frequency timings, separate reduced-basis training costs, and differences against a higher-cutoff full Galerkin calculation at both 15 minutes and 0.04 years.
+
+Set `Engine(params, n=8, backend="schur")` to choose a matrix solver for conditional transforms. Pass `backend="dense"` to an individual `engine.evaluate(...)` call to override that choice. The transform formulation is selected independently with `method`. Inspect `result.backend` to see which backend ran, including `"analytical"` for exact shortcuts.
+
+| Backend | Matrix computation | Supported transform methods |
+| --- | --- | --- |
+| `action` (default) | Matrix-free SciPy exponential action | All four |
+| `dense` | Explicit finite matrix exponential for small cutoffs | All four |
+| `schur` | Shift-and-invert Krylov with a two-Schur Sylvester preconditioner | Full, triangular, continuum |
+| `tridiagonal` | Shift-and-invert Krylov with Schur and pivoted tridiagonal factors | Full, triangular, continuum |
+| `contour` | Nested parabolic quadrature on both halves, using a shared Schur factorization for up to 64 variance states and structured Sylvester solves above that size | Full, triangular, continuum |
+
+The structured backends retain the full correlated operator in their shifted solves. The contour backend checks numerical-range enclosure, tail truncation, shifted residuals and node refinement. A reduced POD basis generally loses the canonical tridiagonal structure. Analytical derivative routines use their existing tangent and jet solvers.
+
+Direct log-price propagation for pricing and filtering uses its own `propagation` setting. The 15-minute `BinaryAsian` price uses simulated spot paths and its scheduled arithmetic fixings. Time these workloads separately when comparing solver performance.
+
+This command times the same finite transform across all five backends.
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_characteristic --methods full --backends action dense schur tridiagonal contour --cutoffs 8 --reference-cutoffs 12 16
+```
+
 ```python
 import numpy as np
 from joint_heston.structural import NAMES
@@ -638,4 +662,4 @@ joint_heston/
   instruments.py, filtering.py, calibration.py, structural.py  compatibility APIs
 ```
 
-The [derivations](docs/derivations/) and [original manuscripts](docs/original/) document the model mathematics.
+The [derivations](docs/correlated/) and [original manuscripts](docs/original/) document the model mathematics.

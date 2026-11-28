@@ -13,10 +13,17 @@ test = ["pytest>=7"]
 include = ["joint_heston*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "slow: convergence sweeps, Monte Carlo and calibration studies (run with --runslow)",
+    "known_issue: documents an audited defect; strict xfail flips to a failure once fixed",
+]
+# Benchmarks live in benchmarks/ (outside testpaths) and run with: pytest benchmarks
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-benchmark>=5.3.1",
     "ruff>=0.17.6",
     "scipy-stubs>=1.15.3.0",
 ]

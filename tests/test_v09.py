@@ -121,7 +121,7 @@ def test_density_projection_matches_separable_full_adjoint_and_reduction():
 
 
 def test_gaussian_moments_match_direct_quadrature_for_mixed_directions():
-    log = LogLaguerre(5, 7.0)
+    log = LogLaguerre(5, 7.0, "hermite")
     mu, sig = Jet(-0.04, 0.7, -0.1, 0.15), Jet(0.12, 0.5, 0.3, -0.2)
     z, w = roots_hermitenorm(16)
     expected = np.zeros((4, log.dim, log.dim))
@@ -172,7 +172,8 @@ def test_static_hessian_shares_only_compatible_payoffs(monkeypatch):
     monkeypatch.setattr(RealJet, "european_coefficients", record)
     name = "log_kappa_q1"
     H = cal.curvature(free=[name], method="analytic")
-    assert len(calls) == len(set(calls)) == 4
+    # Put-call parity prices the vanilla call from the 0.1 cash put field.
+    assert len(calls) == len(set(calls)) == 3
     x = cal.chart.encode(cal.model)
     d = np.eye(len(x))[cal.chart.names.index(name)] * 3e-4
     lo, mid, hi = [cal.evaluate(cal.chart.decode(z)).loss for z in (x - d, x, x + d)]

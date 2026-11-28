@@ -84,14 +84,8 @@ def real_direction(generator, direction):
         (d12, (aP, b.P, K)),
         (d12, (a.P, bP, K)),
         (drift_d, (I, J, D)),
-        (
-            lam_d,
-            (
-                I,
-                J,
-                log.gaussian_jump(generator.mu, P.sigma_j, generator.jump_nodes) - K,
-            ),
-        ),
+        # The generator's own jump matrix; only first-order mark moments needed.
+        (lam_d, (I, J, generator.jump_matrix - K if lam_d else K)),
         (
             generator.lam,
             (

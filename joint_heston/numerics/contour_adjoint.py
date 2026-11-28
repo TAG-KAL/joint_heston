@@ -24,10 +24,21 @@ def contour_adjoint(
     atol=1e-13,
     alpha=2.0,
     max_intervals=128,
+    rule=None,
 ):
     """Return scalar contractions (gradient, optional HVP) and contour diagnostics.
 
-    Terminal and optional constant source arrays have axes (component, state,
+    Discretize-then-differentiate: pass the ContourDiagnostics returned by the
+    forward ``contour_action`` of the same field as ``rule``. The contractions
+    are then evaluated on exactly the accepted forward nodes (same alpha,
+    extent and trapezoid count, reusing the cached shifted factors). They are
+    the exact derivatives of the computed forward value, so the optimizer's
+    objective, gradient and HVP describe one discretization. Error control is
+    normwise over each block (gradient, HVP): solve residuals, contour tail
+    and the nested half-rule difference, which comes free from the even nodes.
+    Without ``rule`` the contour is chosen and refined here (legacy path).
+
+    Terminal and optional source arrays have axes (component, state,
     RHS). A two-dimensional terminal is parameter-independent. For a
     gradient, component order is (base, i=0,...,p-1). Supplying
     weight_direction enables the ordering (base, d, 0, 0d, 1, 1d, ...).
@@ -90,6 +101,27 @@ def contour_adjoint(
         )
         return grad, hvp, ContourDiagnostics(0, alpha, 0.0, 0.0, 0.0, 0.0, 0.0)
 
+    # Widen the parabola when the requested one fails the numerical-range
+    # enclosure. The forward contour_action uses alpha=5 by default.
+    replay = (
+        rule is not None
+        and rule.rule == "nested"
+        and getattr(rule, "substeps", 1) == 1
+        and rule.half_intervals >= 2
+        and rule.half_intervals % 2 == 0
+    )
+    requested = {
+        "sources": sources,
+        "weight_direction": weight_direction,
+        "rtol": rtol,
+        "atol": atol,
+        "alpha": alpha,
+        "max_intervals": max_intervals,
+    }
+    if replay:
+        # The numerical range of G^H is the conjugate of G's, so the forward
+        # enclosure certifies the adjoint contour too.
+        alpha = rule.alpha
     beta = G.enclosure(time, alpha)
     if not np.isfinite(beta) or beta >= alpha:
         raise ArithmeticError("Adjoint contour failed the numerical range enclosure")
@@ -130,11 +162,15 @@ def contour_adjoint(
             majorants @ (2.0 ** ((powers + 1) / 2) * integrals / gap**powers)
         )
 
-    extent = 1.0
-    while not np.all((tail_error := tail(extent)) <= atol / 4):
-        extent += 0.25
-        if extent > 24:
-            raise ArithmeticError("Unable to bound adjoint contour tails")
+    if replay:
+        extent = rule.extent
+        tail_error = tail(extent)
+    else:
+        extent = 1.0
+        while not np.all((tail_error := tail(extent)) <= atol / 4):
+            extent += 0.25
+            if extent > 24:
+                raise ArithmeticError("Unable to bound adjoint contour tails")
 
     def operator_action(i, x, adjoint=False):
         if opnorm[i] == 0:
@@ -193,6 +229,70 @@ def contour_adjoint(
             err + cross_err
         )
 
+    blocks_of = np.r_[
+        np.zeros(len(indices), int), np.ones(len(indices) if mixed else 0, int)
+    ]
+
+    def budget(total):
+        # Normwise per block: ||error|| <= atol + rtol ||value|| (inexact-gradient
+        # condition). A component that is small through cancellation, such as
+        # a gradient entry near an optimum, is not required to be accurate
+        # relative to itself.
+        scale = np.array(
+            [abs(total[blocks_of == b]).max() for b in range(blocks_of.max() + 1)]
+        )
+        return atol + rtol * scale[blocks_of]
+
+    def report(count, error, change, evaluations):
+        return ContourDiagnostics(
+            count,
+            alpha,
+            beta,
+            extent,
+            float(tail_error.max()),
+            float(error.max()),
+            float(change.max()),
+            node_evaluations=evaluations,
+        )
+
+    def split(total):
+        return total[: len(indices)], total[len(indices) :] if mixed else None
+
+    if replay:
+        count = rule.half_intervals
+        step = extent / count
+        total = np.zeros(len(majorants))
+        half = np.zeros_like(total)
+        error = np.zeros_like(total)
+        for j in range(count + 1):
+            value, residual = node(step * j, 5e-15)
+            end = j in (0, count)
+            total += step * (0.5 if end else 1.0) * value
+            error += step * (0.5 if end else 1.0) * residual
+            if j % 2 == 0:
+                half += 2 * step * (0.5 if end else 1.0) * value
+        change = abs(total - half)
+        # The replay is the exact derivative of the forward's discrete value,
+        # so the contour tail and the nested-rule difference are discretization
+        # errors of the objective that the forward already certified, not
+        # errors of this derivative (they are still reported). Only the
+        # inexact shifted solves perturb the derivative. Certify them with the
+        # forward's normwise accuracy, relative to the size of the data in the
+        # contraction (sum |w| |dy|), not to |g|, which vanishes at an optimum.
+        data = majorants.sum(axis=1)
+        scale = np.maximum(abs(total), data)
+        scale = np.array(
+            [scale[blocks_of == b].max() for b in range(blocks_of.max() + 1)]
+        )
+        if np.all(error <= atol + rtol * scale[blocks_of]):
+            return (*split(total), report(count, error, change, count + 1))
+        # Solves too inexact for the forward's accuracy: certify an
+        # independently refined adjoint contour instead. Keep the forward's
+        # parabola: it is certified for this generator, and the adjoint's
+        # numerical range is its conjugate.
+        requested["alpha"] = rule.alpha
+        return contour_adjoint(G, time, terminal, weights, operators, **requested)
+
     evaluations = 0
     for solve_rtol in (5e-14, 5e-15, 1e-15):
         count = 8
@@ -215,26 +315,13 @@ def contour_adjoint(
                 error += factor * residual
             if previous is not None:
                 change = abs(total - previous)
-                budget = atol + rtol * abs(total)
-                if np.all(tail_error + error + change <= budget):
-                    return (
-                        total[: len(indices)],
-                        total[len(indices) :] if mixed else None,
-                        ContourDiagnostics(
-                            count,
-                            alpha,
-                            beta,
-                            extent,
-                            float(tail_error.max()),
-                            float(error.max()),
-                            float(change.max()),
-                            node_evaluations=evaluations,
-                        ),
-                    )
-                if np.all(tail_error + change <= budget):
+                allowed = budget(total)
+                if np.all(tail_error + error + change <= allowed):
+                    return (*split(total), report(count, error, change, evaluations))
+                if np.all(tail_error + change <= allowed):
                     break
             previous = total.copy()
             count *= 2
     raise ArithmeticError(
-        f"Adjoint contour failed budgets: maximum solve ratio {max(error / budget):.3g}, refinement ratio {max(change / budget):.3g}"
+        f"Adjoint contour failed budgets: maximum solve ratio {max(error / allowed):.3g}, refinement ratio {max(change / allowed):.3g}"
     )

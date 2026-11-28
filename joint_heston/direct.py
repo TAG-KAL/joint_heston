@@ -39,7 +39,7 @@ def intrinsic(x):
 class LogLaguerre(ContinuousLaguerre):
     n: int
     scale: float = 8.0
-    jump_method: str = "hermite"
+    jump_method: str = "real"
 
     def __post_init__(self):
         if self.n < 2 or not np.isfinite(self.scale) or self.scale <= 0:
@@ -112,70 +112,87 @@ class LogLaguerre(ContinuousLaguerre):
     def gaussian_jump_direction(self, mu, sigma, dmu, dsigma, nodes=48):
         if dmu == 0 and dsigma == 0:
             return np.zeros((self.dim, self.dim))
-        _, D, Dz, *_ = self.gaussian_moments(mu, sigma, nodes)
+        _, D, Dz = self.gaussian_moments(mu, sigma, nodes, order=1)
         return dmu * D + dsigma * Dz
 
-    def _mark_matrices(self, pos, neg):
+    def _mark_matrices(self, pos, neg, order=2):
         """Differentiate the projected translation under the Gaussian expectation.
 
         The mark columns carry weights 1, Z and Z². Integration by parts on
         continuous trial functions gives J''(y) = -(D T).T @ T_y @ (D T).
+        First order needs only the value and the first two mark columns.
         """
-        moments = np.empty((6, self.dim, self.dim))
-        for j in range(3):
+        moments = np.empty((3 * order, self.dim, self.dim))
+        for j in range(1 + order):
             raw = LaguerreTranslation(self, pos[:, j], neg[:, j]).raw_matrix()
             if j == 0:
                 moments[0] = self.project_matrix(raw)
             first = self.raw_derivative(raw.T, transpose=True).T
             if j < 2:
                 moments[j + 1] = self.project_matrix(first)
-            moments[j + 3] = -self.project_matrix(
-                self.raw_derivative(first, transpose=True)
-            )
+            if order == 2:
+                moments[j + 3] = -self.project_matrix(
+                    self.raw_derivative(first, transpose=True)
+                )
         return moments
 
-    def gaussian_moments(self, mu, sigma, nodes):
-        key = (self.jump_method, float(mu), float(sigma), nodes)
-        if key not in self._jump_moments:
-            if self.jump_method == "hermite" or sigma == 0:
-                z, w = gaussian_hermite_rule(nodes)
-                y = mu + sigma * z
-                values = laguerre_functions(2 * self.n, self.scale * abs(y))
-                powers = w[:, None] * np.stack((np.ones_like(z), z, z * z), axis=1)
-                moments = self._mark_matrices(
-                    values[:, y >= 0] @ powers[y >= 0], values[:, y < 0] @ powers[y < 0]
-                )
-            elif 2 * self.n * self.scale * sigma < 1:
-                # Below the scale resolved by the basis, 1/sigma exceeds the
-                # Laguerre derivative scale. Project bounded mark moments before
-                # differentiating to avoid cancellation of O(sigma^-2) scores.
-                pos, neg = gaussian_sequences(
-                    self.n, self.scale, mu, sigma, self.jump_method, derivatives=False
-                )
-                p = gaussian_mark_powers(pos[:, 0], self.scale, mu, sigma)
-                m = gaussian_mark_powers(neg[:, 0], self.scale, -mu, sigma)
-                m[:, 1] *= -1
-                moments = self._mark_matrices(p, m)
-            else:
-                pos, neg = gaussian_sequences(
-                    self.n, self.scale, mu, sigma, self.jump_method
-                )
-                moments = np.empty((6, self.dim, self.dim))
-                for j, (p, m) in enumerate(zip(pos.T, neg.T)):
-                    moments[j] = LaguerreTranslation(self, p, m).matrix
-            moments.setflags(write=False)
-            if moments.nbytes > 32 * 1024**2:
-                return moments
-            limit = min(4, (32 * 1024**2) // moments.nbytes)
-            if len(self._jump_moments) >= limit:
-                self._jump_moments.pop(next(iter(self._jump_moments)))
-            self._jump_moments[key] = moments
-        return self._jump_moments[key]
+    def _jump_key(self, mu, sigma, nodes):
+        # Quadrature nodes only affect the Gauss-Hermite rule.
+        hermite = self.jump_method == "hermite" or sigma == 0
+        return (self.jump_method, float(mu), float(sigma), nodes if hermite else None)
+
+    def gaussian_moments(self, mu, sigma, nodes, order=2):
+        """Value and Gaussian (mu, sigma) derivative matrices of the jump law.
+
+        order=2 returns value, mu, sigma, mu-mu, mu-sigma and sigma-sigma;
+        order=1 returns only the first three.
+        """
+        if order not in (1, 2):
+            raise ValueError("Gaussian moment order must be one or two")
+        key = self._jump_key(mu, sigma, nodes)
+        cached = self._jump_moments.get(key)
+        if cached is not None and len(cached) >= 3 * order:
+            return cached if order == 2 else cached[:3]
+        if self.jump_method == "hermite" or sigma == 0:
+            z, w = gaussian_hermite_rule(nodes)
+            y = mu + sigma * z
+            values = laguerre_functions(2 * self.n, self.scale * abs(y))
+            powers = w[:, None] * np.stack((np.ones_like(z), z, z * z), axis=1)
+            moments = self._mark_matrices(
+                values[:, y >= 0] @ powers[y >= 0],
+                values[:, y < 0] @ powers[y < 0],
+                order,
+            )
+        elif 2 * self.n * self.scale * sigma < 1:
+            # Below the scale resolved by the basis, 1/sigma exceeds the
+            # Laguerre derivative scale. Project bounded mark moments before
+            # differentiating to avoid cancellation of O(sigma^-2) scores.
+            pos, neg = gaussian_sequences(
+                self.n, self.scale, mu, sigma, self.jump_method, derivatives=False
+            )
+            p = gaussian_mark_powers(pos[:, 0], self.scale, mu, sigma)
+            m = gaussian_mark_powers(neg[:, 0], self.scale, -mu, sigma)
+            m[:, 1] *= -1
+            moments = self._mark_matrices(p, m, order)
+        else:
+            pos, neg = gaussian_sequences(
+                self.n, self.scale, mu, sigma, self.jump_method
+            )
+            moments = np.empty((3 * order, self.dim, self.dim))
+            for j, (p, m) in enumerate(zip(pos.T[: 3 * order], neg.T)):
+                moments[j] = LaguerreTranslation(self, p, m).matrix
+        moments.setflags(write=False)
+        if moments.nbytes > 32 * 1024**2:
+            return moments
+        self._jump_moments.pop(key, None)
+        limit = min(4, (32 * 1024**2) // moments.nbytes)
+        if len(self._jump_moments) >= limit:
+            self._jump_moments.pop(next(iter(self._jump_moments)))
+        self._jump_moments[key] = moments
+        return moments
 
     def gaussian_jump(self, mu, sigma, nodes=48):
-        cached = self._jump_moments.get(
-            (self.jump_method, float(mu), float(sigma), nodes)
-        )
+        cached = self._jump_moments.get(self._jump_key(mu, sigma, nodes))
         if cached is not None:
             return cached[0].copy()
         return self.gaussian_operator(mu, sigma, nodes).matrix
@@ -413,7 +430,7 @@ class DirectEuropean:
         jump_nodes=48,
         source_nodes=100,
         anchor_sigma=0.15,
-        jump_method="hermite",
+        jump_method="real",
         propagation="taylor",
     ):
         self.engine = engine
@@ -492,14 +509,18 @@ class DirectEuropean:
         F = self.source
         if tau == 0:
             return self.initial.reshape(self.generator.shape, order="F").copy()
-
-        y = self.generator.structured_action(self.initial, tau, source=F)
+        # The source is time-independent, so the affine semigroup continues
+        # the nearest cached earlier maturity: total cost max(T), not sum(T).
+        start = max((t for t in self._cache if t < tau), default=0.0)
+        initial = self._cache[start].ravel(order="F") if start > 0 else self.initial
+        step = tau - start
+        y = self.generator.structured_action(initial, step, source=F)
         if y is None:
             A = self.G
             y = expm_multiply(
-                tau * A.affine_operator(F),
-                np.r_[self.initial, 1.0],
-                traceA=tau * A.trace,
+                step * A.affine_operator(F),
+                np.r_[initial, 1.0],
+                traceA=step * A.trace,
             )[:-1]
         y = y.reshape(self.generator.shape, order="F")
         self._cache[tau] = y

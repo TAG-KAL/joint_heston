@@ -5,6 +5,7 @@ parameter differencing, Fourier inversion, or changing likelihood approximation.
 """
 
 from collections import Counter
+from dataclasses import replace
 
 import numpy as np
 
@@ -203,8 +204,6 @@ def objective_jet(
                 gain = base - E1
             return gain / (T * (E1 if c.notional_at == "end" else base))
         if isinstance(c, ContinuousBarrier):
-            from dataclasses import replace
-
             from ..differentiation.killed import barrier_jet
 
             return barrier_jet(
@@ -239,12 +238,17 @@ def objective_jet(
                 + bb * sig[0] * sig[1] * z1 * z2
             )
             return f0 + V @ f + cross * (V[:, 0] * V[:, 1]).sqrt()
+        offset = 0.0
+        if pr.options._parity(c):
+            # Exact parity: the offset is constant in the natural coordinates.
+            offset = pr.options.parity_offset(c, S)
+            c = replace(c, kind="put")
         stock, fun, left, right = pr.options._payoff(c)
         solver = pr.options.solver(stock)
         x = np.log(S / c.strike)
         scale = S if stock else c.strike if c.payoff == "vanilla" else c.cash
         if c.maturity == 0:
-            return Jet(np.full(len(V.v), scale * fun(np.asarray(x))))
+            return Jet(np.full(len(V.v), scale * fun(np.asarray(x)) + offset))
         if stock not in solvers:
             solvers[stock] = RealJet(solver.generator, d, e, mixed, p, (a, b))
         R = solvers[stock]
@@ -255,6 +259,7 @@ def objective_jet(
             scale
             * np.exp(-solver.generator.discount * c.maturity)
             * R.evaluate(payoffs[key], solver, x, V, left, right)
+            + offset
         )
 
     def gauss(qs, V, C):
@@ -450,7 +455,7 @@ def _natural_directions(chart, x, d, e, restricted):
     return u, v, w
 
 
-def analytic_joint_curvature(cal, P, free, european=False):
+def analytic_joint_curvature(cal, P, free, european=False, base_loss=None):
     _check_curvature_support(cal)
     chart = cal.chart
     x = chart.encode(P)
@@ -460,7 +465,7 @@ def analytic_joint_curvature(cal, P, free, european=False):
     H = np.zeros((len(D), len(D)))
     g = np.zeros(len(D))
     context = _pricing_context(cal, P)
-    base = cal.evaluate(P).loss
+    base = cal.evaluate(P).loss if base_loss is None else base_loss
     for i, e in enumerate(D):
         natural = [
             _natural_directions(chart, x, d, e, P.restricted_mode) for d in D[: i + 1]
@@ -568,6 +573,8 @@ def _option_groups(pricer, data):
             or not contract.maturity
         ):
             continue
+        if pricer.options._parity(contract):
+            contract = replace(contract, kind="put")
         stock, fun, left, right = pricer.options._payoff(contract)
         by_time = by_numeraire.setdefault(stock, {})
         group = by_time.setdefault(contract.maturity, {})
@@ -647,7 +654,7 @@ def _directional_objectives(cal, P, natural, context, *, mixed, details=False):
         )
 
 
-def hessian_vector_operator(cal, P, free, base_loss=None):
+def hessian_vector_operator(cal, P, free, base_loss=None, context=None):
     """Exact finite Hessian actions at one chart point, with shared pricing context."""
     _check_curvature_support(cal)
     chart = cal.chart
@@ -656,7 +663,7 @@ def hessian_vector_operator(cal, P, free, base_loss=None):
     if not names or len(set(names)) != len(names):
         raise ValueError("Select distinct free coordinates")
     directions = np.eye(len(x))[[chart.names.index(k) for k in names]]
-    context = _pricing_context(cal, P)
+    context = _pricing_context(cal, P) if context is None else context
     base = cal.evaluate(P).loss if base_loss is None else base_loss
 
     def apply(vector):
@@ -685,7 +692,9 @@ def hessian_vector_operator(cal, P, free, base_loss=None):
     return apply
 
 
-def analytic_joint_jacobian(cal, P, coordinates=None, free=None, base=None):
+def analytic_joint_jacobian(
+    cal, P, coordinates=None, free=None, base=None, context=None
+):
     """Exact finite score and residual Jacobian in constrained coordinates."""
     if cal.data.returns and cal.filter_method not in (
         "laguerre",
@@ -707,7 +716,7 @@ def analytic_joint_jacobian(cal, P, coordinates=None, free=None, base=None):
     if not names:
         raise ValueError("Select at least one free coordinate")
     idx = [chart.names.index(k) for k in names]
-    context = _pricing_context(cal, P)
+    context = _pricing_context(cal, P) if context is None else context
     base = cal.evaluate(P) if base is None else base
     J = []
     S = []

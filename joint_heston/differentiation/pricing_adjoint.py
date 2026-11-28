@@ -3,7 +3,7 @@ The log payoff generator, anchor source and moving evaluation basis are the
 same as in direct pricing. Time integral refinement is empirical.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.integrate import simpson
@@ -51,6 +51,9 @@ def european_adjoint(
         if not isinstance(o, Option) or o.exercise:
             raise ValueError("European queries only")
         val += wt * pricer.price(o, S, v)
+        if pricer._parity(o):
+            # Call = put + constant parity offset; differentiate the put.
+            o = replace(o, kind="put")
         if o.maturity > 0:
             groups.setdefault((o.kind, o.payoff, o.maturity), []).append((o, S, v, wt))
     E = pricer.engine

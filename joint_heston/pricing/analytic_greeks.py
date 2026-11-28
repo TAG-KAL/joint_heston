@@ -1,5 +1,7 @@
 """Differentiate the actual propagated European payoff tensor in state coordinates."""
 
+from dataclasses import replace
+
 import numpy as np
 
 from ..contracts import Option
@@ -16,11 +18,16 @@ def direct_greeks(pricer, o, S, v, side="right"):
     if side not in ("left", "right"):
         raise ValueError("Choose derivative side at log-moneyness zero")
     base = pricer.options
+    if base._parity(o):
+        # The price is the put plus S exp(-qT) - K exp(-rT); only delta moves.
+        out = direct_greeks(pricer, replace(o, kind="put"), S, v, side)
+        out["value"] += base.parity_offset(o, S)
+        out["delta"] += np.exp(-pricer.engine.params.q * o.maturity)
+        return out
     stock, _fun, _left, _right = base._payoff(o)
     s = base.solver(stock)
     value = base.price(o, S, v)
-    key = (o.kind, o.payoff, o.maturity, (), (), None, None, stock)
-    H = base._cache[key]
+    H = base._european_state(o)
     x = np.log(S / o.strike)
     log = s.log
     n = log.n
@@ -32,8 +39,9 @@ def direct_greeks(pricer, o, S, v, side="right"):
         else np.r_[np.zeros(n), raw]
     )
     L = e @ log.T
-    Lx = e @ log.raw_D @ log.T
-    Lxx = e @ log.raw_D @ log.raw_D @ log.T
+    raw_x = log.raw_derivative(e, transpose=True)
+    Lx = raw_x @ log.T
+    Lxx = log.raw_derivative(raw_x, transpose=True) @ log.T
     a, b = pricer.engine.evaluation(v)
     A, B = pricer.engine.bases
     da = A.D.T @ a

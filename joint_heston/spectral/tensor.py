@@ -1,6 +1,7 @@
 """Matrix-free two-factor generator and autonomous response."""
 
 import numpy as np
+from scipy.linalg import expm
 from scipy.sparse.linalg import LinearOperator, expm_multiply
 
 from .canonical_bands import CanonicalBands
@@ -89,18 +90,99 @@ class Tensor:
             result += self._density_weight * self._density_matrix
         return result
 
+    def separable(self):
+        """Factor generators (L, R, s) if the sum is L(x)I + I(x)R + sI, else None."""
+        if not hasattr(self, "_separable"):
+            self._separable = _split_separable(self)
+        return self._separable
+
     def propagate(self, X, t):
         if t == 0:
             return X.copy()
+        split = self.separable()
+        if split is not None:
+            return separable_propagate(*split, X, t)
         return expm_multiply(
             t * self.linear(), X.ravel(order="F"), traceA=t * self.trace
         ).reshape(self.shape, order="F")
 
     def reduce(self, U, V):
+        shape = (U.shape[1], V.shape[1])
+        if (
+            self._density_matrix is None
+            or self._density_weight == 0
+            or len(self._density_terms)
+        ):
+            return Tensor(
+                shape, [(q, U.T @ A @ U, V.T @ B @ V) for q, A, B in self.terms]
+            )
+        # A dense projection without separable terms: Galerkin-reduce the matrix
+        # itself, vec(U^T X V) = (V (x) U)^T vec(X) in column-major order.
+        if np.iscomplexobj(U) or np.iscomplexobj(V):
+            raise ValueError("Dense density reduction requires real bases")
+        K = np.kron(V, U)
         return Tensor(
-            (U.shape[1], V.shape[1]),
-            [(q, U.T @ A @ U, V.T @ B @ V) for q, A, B in self.terms],
+            shape,
+            [(q, U.T @ A @ U, V.T @ B @ V) for q, A, B in self._terms],
+            self._density_weight,
+            density_matrix=K.T @ self._density_matrix @ K,
         )
+
+
+def _split_separable(op):
+    """Return (L, R, s) when op is exactly L X + X R^T + s X, else None."""
+    if op._density_matrix is not None and op._density_weight != 0:
+        return None
+    n1, n2 = op.shape
+    I1, I2 = np.eye(n1), np.eye(n2)
+    L = np.zeros((n1, n1), complex)
+    R = np.zeros((n2, n2), complex)
+    s = 0j
+    for q, A, B in op._terms:
+        left = A.shape == I1.shape and np.array_equal(A, I1)
+        right = B.shape == I2.shape and np.array_equal(B, I2)
+        if left and right:
+            s += q
+        elif right:
+            L += q * A
+        elif left:
+            R += q * B
+        else:
+            return None
+    return L, R, s
+
+
+def separable_propagate(L, R, s, X, t):
+    """exp(t(L(x)I + I(x)R + s)) acting on X: e^{ts} expm(tL) X expm(tR)^T."""
+    if t == 0:
+        return np.array(X, complex)
+    return np.exp(t * s) * (expm(t * L) @ X @ expm(t * R).T)
+
+
+def compress_terms(terms, shape, rtol=1e-14):
+    """Van Loan (Kronecker-rank) compression of sum q A (x) B, A (n1,n1), B (n2,n2).
+
+    The rearranged (n1^2, n2^2) matrix sum q vec(A) vec(B)^T is truncated so
+    the discarded singular values have Frobenius norm <= rtol times the total.
+    Returns the original terms when the rank is not reduced.
+    """
+    terms = [(q, A, B) for q, A, B in terms if q != 0]
+    if len(terms) < 2:
+        return list(terms)
+    n1, n2 = shape
+    left = np.stack([q * np.asarray(A).ravel() for q, A, _ in terms], axis=1)
+    right = np.stack([np.asarray(B).ravel() for _, _, B in terms], axis=1)
+    Q1, R1 = np.linalg.qr(left)
+    Q2, R2 = np.linalg.qr(right)
+    u, sigma, vh = np.linalg.svd(R1 @ R2.T)
+    tail = np.sqrt(np.cumsum((sigma**2)[::-1])[::-1])
+    total = tail[0] if len(tail) else 0.0
+    keep = int(np.count_nonzero(tail > rtol * total))
+    if keep >= len(terms) or total == 0:
+        return list(terms)
+    A = (Q1 @ u[:, :keep]).T.reshape(keep, n1, n1)
+    B = (Q2 @ vh[:keep].T).T.reshape(keep, n2, n2)
+    return [(sigma[k], A[k], B[k]) for k in range(keep)]
 
 
 def correlation_terms(c, bases):
@@ -142,17 +224,20 @@ def finite_response(full, ref, cross, X, t):
     def mv(x):
         a = x[:n].reshape(sh, order="F")
         b = x[n:].reshape(sh, order="F")
+        # full = ref + cross term by term, so cross(a) + full(b) shares one
+        # application of the (density-dominated) correlation operator.
         return np.r_[
             ref.action(a).ravel(order="F"),
-            (cross.action(a) + full.action(b)).ravel(order="F"),
+            (ref.action(b) + cross.action(a + b)).ravel(order="F"),
         ]
 
     def rmv(x):
         a = x[:n].reshape(sh, order="F")
         b = x[n:].reshape(sh, order="F")
+        shared = cross.adjoint(b)
         return np.r_[
-            (ref.adjoint(a) + cross.adjoint(b)).ravel(order="F"),
-            full.adjoint(b).ravel(order="F"),
+            (ref.adjoint(a) + shared).ravel(order="F"),
+            (ref.adjoint(b) + shared).ravel(order="F"),
         ]
 
     op = LinearOperator((2 * n, 2 * n), matvec=mv, rmatvec=rmv, dtype=np.complex128)

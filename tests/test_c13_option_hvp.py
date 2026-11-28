@@ -56,7 +56,9 @@ def test_mixed_surface_and_concurrent_quotes_share_contour_hierarchy(
     assert sorted(c for c in calls if c[2] == components) == [
         (False, 0.08, components, 2),
         (False, 0.12, components, 1),
-        (True, 0.08, components, 2),
+        # Parity prices the vanilla call from the cash put field; only the
+        # asset digital stays on the share numeraire.
+        (True, 0.08, components, 1),
     ]
     assert any(c[2] == 4 for c in calls) == decline_batch
 

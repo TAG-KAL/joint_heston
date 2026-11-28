@@ -280,7 +280,12 @@ class JointCalibration:
             float(0.5 * r @ r - self.return_weight * ll), r, float(ll), evidence, H, d
         )
 
-    def _chart_direction(self, x, j, pp, pm, h):
+    def _chart_direction(self, x, j, h):
+        """Natural-coordinate chart tangent from the analytic chart jet (C.10.2e).
+
+        Only at the strict-boundary max kink, where the chart is not
+        differentiable, the central difference of the decoded chart is used.
+        """
         try:
             return self.chart.direction(x, np.eye(len(x))[j])
         except ValueError as e:
@@ -288,7 +293,50 @@ class JointCalibration:
                 raise
             from ..differentiation.structural import natural_vector
 
-            return (natural_vector(pp) - natural_vector(pm)) / (2 * h)
+            step = np.eye(len(x))[j] * h
+            return (
+                natural_vector(self.chart.decode(x + step))
+                - natural_vector(self.chart.decode(x - step))
+            ) / (2 * h)
+
+    def _hybrid_uses_exact_jets(self):
+        """Whether the hybrid gradient should use the exact analytic jets.
+
+        local_jacobian is exact only for static European/discrete-barrier
+        quotes and the plain direct Laguerre return chain. Concurrent quote
+        operators (C.10.14d with a moving quote projection), other static
+        contracts, other filters and the restricted chart are central
+        differences there, an O(step^2) error (about 1e-7 at step=1e-4). The
+        analytic joint jets differentiate the same finite objective exactly
+        at comparable cost, so use them whenever they support the objective.
+        """
+        from ..contracts import Barrier, Option
+        from .joint_curvature import supported
+
+        data = self.data
+        if self.filter_method == "particle":
+            return False
+        restricted = self.model.restricted_mode
+        approximate = any(
+            not isinstance(q.contract, (Option, Barrier)) or restricted
+            for q in data.quotes
+        ) or bool(
+            data.returns
+            and (
+                data.concurrent_quotes or self.filter_method != "laguerre" or restricted
+            )
+        )
+        if not approximate:
+            return False
+        quotes = [
+            *data.quotes,
+            *(q for qs in data.concurrent_quotes.values() for q in qs),
+        ]
+        return all(supported(q) for q in quotes) and (
+            not data.returns
+            or self.filter_method
+            in ("laguerre", "cell_laguerre", "positive_grid", "guarded_grid")
+        )
 
     def local_jacobian(self, P, coordinates=None, free=None, step=1e-4):
         """Hybrid derivative of the same finite objective. Analytic direct European
@@ -335,7 +383,7 @@ class JointCalibration:
             delta[j] = h
             pp = self.chart.decode(x + delta)
             pm = self.chart.decode(x - delta)
-            d = self._chart_direction(x, j, pp, pm, h)
+            d = self._chart_direction(x, j, h)
             Ep = Engine(pp, self.n)
             Em = Engine(pm, self.n)
             prp = PricingEngine(Ep, **self.pricing_settings)
@@ -401,10 +449,10 @@ class JointCalibration:
             self, self.model if P is None else P, coordinates, free
         )
 
-    def curvature(self, P=None, free=None, method="auto", step=1e-4):
+    def curvature(self, P=None, free=None, method="auto", step=1e-4, base_loss=None):
         from .curvature import calibration_curvature
 
-        return calibration_curvature(self, P, free, method, step)
+        return calibration_curvature(self, P, free, method, step, base_loss)
 
     def hessian_vector(self, direction, P=None, free=None):
         """Apply the observed finite objective Hessian in free chart coordinate order."""
@@ -493,7 +541,21 @@ class JointCalibration:
                 cache[key] = self.evaluate(decode(y))
             return cache[key]
 
+        exact_hybrid = gradient == "hybrid" and self._hybrid_uses_exact_jets()
+
         def compute_jacobian(y):
+            if exact_hybrid:
+                xx = x0.copy()
+                xx[idx] = y
+                from .joint_curvature import analytic_joint_jacobian
+
+                try:
+                    return analytic_joint_jacobian(
+                        self, decode(y), xx, names, base=ev(y)
+                    )
+                except (ArithmeticError, NotImplementedError, ValueError):
+                    # Max-kink chart or unmatched jet: labelled hybrid tangent.
+                    return self.local_jacobian(decode(y), xx, names, step)
             if gradient in ("analytic", "contour-adjoint"):
                 xx = x0.copy()
                 xx[idx] = y
@@ -538,7 +600,7 @@ class JointCalibration:
             @lru_cache(maxsize=1)
             def adjoint_at(point):
                 return contour_adjoint_operator(
-                    self, decode(point), names, ev(point).loss
+                    self, decode(point), names, base=ev(point)
                 )
 
             @lru_cache(maxsize=1)
@@ -565,20 +627,18 @@ class JointCalibration:
                     "Shared pricing adjoint optimizer currently requires static European quotes in extended chart"
                 )
             from ..differentiation.pricing_adjoint import european_adjoint
-            from ..differentiation.structural import natural_vector
 
             def adj(y):
                 P = decode(y)
                 r = ev(y).residuals
                 pr = PricingEngine(Engine(P, self.n), **self.pricing_settings)
-                dirs = []
-                for i in range(len(y)):
-                    h = step * max(1.0, abs(y[i]))
-                    d = np.eye(len(y))[i] * h
-                    dirs.append(
-                        (natural_vector(decode(y + d)) - natural_vector(decode(y - d)))
-                        / (2 * h)
-                    )
+                xx = x0.copy()
+                xx[idx] = y
+                # Analytic chart directions (chart_jet), not decoded differences.
+                dirs = [
+                    self._chart_direction(xx, j, step * max(1.0, abs(xx[j])))
+                    for j in idx
+                ]
                 weights = solve_triangular(self.chol.T, r, lower=False)
                 queries = [(q.contract, q.S, q.v) for q in self.data.quotes]
                 a = european_adjoint(pr.options, queries, weights, dirs, time_nodes=17)
@@ -615,21 +675,38 @@ class JointCalibration:
                     self, decode(point), names, ev(point).loss
                 )
 
+            @lru_cache(maxsize=1)
+            def curvature_at(point):
+                # One analytic Hessian per iterate. Its gradient row is the
+                # same finite-objective score, so the analytic optimizer reuses
+                # it instead of rebuilding the jets for jac at that point.
+                return self.curvature(
+                    decode(point), names, method="analytic", base_loss=ev(point).loss
+                )
+
             curvature = (
                 {"hessp": lambda x, v: hessian_at(tuple(x))(v)}
                 if optimizer == "trust-hvp"
-                else {
-                    "hess": lambda x: (
-                        self.curvature(decode(x), names, method="analytic").matrix
-                    )
-                }
+                else {"hess": lambda x: curvature_at(tuple(x)).matrix}
             )
+            if gradient == "contour-adjoint":
+                gradient_function = adj
+            elif optimizer == "trust":
+
+                def gradient_function(y):
+                    return curvature_at(tuple(y)).gradient.copy()
+
+            else:
+
+                def gradient_function(y):
+                    return jac(y)[2]
+
             opt = minimize(
                 loss,
                 y,
                 method="trust-constr",
                 bounds=box,
-                jac=adj if gradient == "contour-adjoint" else lambda y: jac(y)[2],
+                jac=gradient_function,
                 **curvature,
                 options={"maxiter": maxiter, "gtol": 1e-7},
             )
@@ -723,10 +800,14 @@ class JointCalibration:
             if gradient == "hybrid" and self.filter_method != "particle"
             else "Finite differences of matching numerical objective; particle optimization derivative-free."
         )
-        if gradient == "hybrid" and self.filter_method in (
-            "positive",
-            "positive_grid",
-            "guarded_grid",
+        if exact_hybrid:
+            d["gradient_method"] = (
+                "Hybrid resolved to the analytic finite joint jets (exact score of the same objective); labelled central-difference tangents only where the jets decline."
+            )
+        if (
+            gradient == "hybrid"
+            and not exact_hybrid
+            and self.filter_method in ("positive", "positive_grid", "guarded_grid")
         ):
             d["gradient_method"] = (
                 "Analytic static quote tangents; numerical derivatives of the selected positive finite likelihood."

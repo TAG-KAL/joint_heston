@@ -2,7 +2,7 @@
 The default is direct real-space Laguerre, never Fourier inversion.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import roots_legendre
@@ -419,6 +419,14 @@ class PricingEngine:
         E = self.engine
         P = self.params
         o = Option(c.strike_ratio, c.maturity - c.reset, c.kind)
+        if self.options._parity(o):
+            # Match OptionPricer: at reset the call is the put plus
+            # S_reset (e^{-q tau} - k e^{-r tau}), and E^Q[e^{-r reset} S_reset]
+            # = S e^{-q reset}.
+            tau = o.maturity
+            return self.forward_start(replace(c, kind="put"), S, v) + S * np.exp(
+                -P.q * c.reset
+            ) * (np.exp(-P.q * tau) - c.strike_ratio * np.exp(-P.r * tau))
         stock, fun, left, right = self.options._payoff(o)
         solver = self.options.solver(stock)
         x = -np.log(c.strike_ratio)
@@ -577,6 +585,10 @@ class PricingEngine:
             and not self.options._compressors
         ):
             o = contract
+            if self.options._parity(o):
+                # Match OptionPricer.price: call = cash put + parity offset.
+                put = self.batch(replace(o, kind="put"), S, V, quantity, **kwargs)
+                return put + self.options.parity_offset(o, S)
             stock, fun, _left, _right = self.options._payoff(o)
             solver = self.options.solver(stock)
             x = np.log(S / o.strike)

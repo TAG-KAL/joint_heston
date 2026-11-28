@@ -3,6 +3,8 @@ Extended European claims use analytic operator, forcing, and evaluation derivati
 Restricted chart uses an explicitly labelled operator difference fallback.
 """
 
+from dataclasses import replace
+
 import numpy as np
 
 from ..contracts import Barrier, Option
@@ -39,6 +41,10 @@ def direct_sensitivity(pricer, contract, S, v, direction, step=1e-5):
             "direct",
             "terminal payoff independent of structure",
         )
+    if pricer._parity(contract):
+        # Match pricing: call = put + offset constant in natural coordinates.
+        put = direct_sensitivity(pricer, replace(contract, kind="put"), S, v, d)
+        return replace(put, value=put.value + pricer.parity_offset(contract, S))
     stock, fun, left, right = pricer._payoff(contract)
     s = pricer.solver(stock)
 

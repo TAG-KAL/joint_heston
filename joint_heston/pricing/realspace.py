@@ -185,27 +185,58 @@ class RealGenerator:
         if not self._structured:
             raise ValueError("Raw action requires the original Laguerre generator")
         a, b, d = self.shape
-        X = np.asarray(x).reshape(d, b, a, -1).transpose(0, 3, 1, 2)
+        x = np.asarray(x)
+        # Native F order is (a, b, log) per column, so rows are (log, b, a).
+        X = x.reshape(d, b, a, -1).transpose(0, 3, 1, 2)
+        packed = self._raw_variance
 
-        def variance(terms, V):
+        def variance(key, V):
+            if packed is not None:
+                M = packed[key]
+                return (V.reshape(-1, a * b) @ (M if adjoint else M.T)).reshape(V.shape)
             return sum(
                 q * ((B.T if adjoint else B) @ V @ (A if adjoint else A.T))
-                for q, A, B in terms
+                for q, A, B in self._raw_groups[key]
             )
 
         rw = self.return_weight
-        first = (-rw if adjoint else rw) * self.log.differentiate(X)
-        second = rw**2 * self.log.differentiate(X, 2)
-        Y = variance(self.variance_terms, X) + self.drift * first
-        Y += variance(self.leverage_terms, first + int(self.stock) * X)
-        Y += variance(self.var_terms, second)
-        Y += (-1 + 2 * int(self.stock)) * variance(
-            self.var_terms if self.measure == "Q" else self.var_terms[:2], first
-        )
+        log = self.log
+        # Share one lift and first derivative between both log derivatives.
+        raw = log.raw_derivative(log.lift(X))
+        first = (-rw if adjoint else rw) * log.restrict(raw)
+        second = -(rw**2) * log.restrict(log.raw_derivative(raw, transpose=True))
+        Y = variance("state", X) + self.drift * first
+        Y += variance("leverage", first + int(self.stock) * X)
+        # By linearity, one variance pass carries both log derivatives. The P
+        # log drift omits the cross-factor variance term (see _native_tensor).
+        Y += variance("drift", second + (-1 + 2 * int(self.stock)) * first)
+        if self.measure == "P":
+            Y += variance("cross", second)
         if self.lam and rw:
             jump = self.jump_translation.transpose if adjoint else self.jump_translation
             Y += self.lam * (jump.apply(X.reshape(d, -1)).reshape(X.shape) - X)
         return Y.transpose(0, 2, 3, 1).reshape(x.shape)
+
+    @cached_property
+    def _raw_groups(self):
+        drift = self.var_terms if self.measure == "Q" else self.var_terms[:2]
+        return {
+            "state": self.variance_terms,
+            "leverage": self.leverage_terms,
+            "drift": drift,
+            "cross": self.var_terms[len(drift) :],
+        }
+
+    @cached_property
+    def _raw_variance(self):
+        """Kronecker-packed variance planes, one BLAS multiply per group."""
+        a, b, _ = self.shape
+        if a * b > 64:
+            return None
+        return {
+            key: sum((q * np.kron(B, A) for q, A, B in terms), np.zeros((a * b,) * 2))
+            for key, terms in self._raw_groups.items()
+        }
 
     def _raw_exponential(self, X, t, adjoint, source):
         size = self.size
@@ -254,7 +285,8 @@ class RealGenerator:
     def _assembled_canonical_bytes(self):
         d = self.log.dim
         n = self.shape[0] * self.shape[1]
-        return 16 * d * (d + n**2)
+        # Log matrix, d block inverses of size n x n and the n x n central LU.
+        return 16 * (d * d + (d + 1) * n**2)
 
     @property
     def _canonical_backend(self):
@@ -348,7 +380,7 @@ class EventSolver:
         extent=None,
         stock=False,
         return_weight=1.0,
-        jump_method="hermite",
+        jump_method="real",
         propagation="taylor",
     ):
         if anchor_width <= 0 or quad_nodes < 8:

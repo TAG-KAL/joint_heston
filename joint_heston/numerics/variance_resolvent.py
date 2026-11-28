@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from inspect import signature
 from numbers import Integral
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from scipy.linalg import norm, schur
@@ -15,6 +16,34 @@ from ..spectral.canonical_bands import CanonicalBands
 from ..spectral.tensor import Tensor, correlation_terms
 
 _GMRES_TOL = "rtol" if "rtol" in signature(gmres).parameters else "tol"
+
+
+_PRIVATE_DENSITY = WeakKeyDictionary()
+
+
+def _density_matrix(engine, terms, limit=24**2):
+    """Assembled rational-potential projection for small finite systems.
+
+    One dense product replaces the separable quadrature terms. Reuse the
+    engine's projection when it exists; otherwise assemble one copy per
+    engine, shared by its plans, without populating the engine cache.
+    """
+    if not terms or engine.variance_size > limit:
+        return None
+    matrix = getattr(engine, "_density_matrix", None)
+    if matrix is not None:
+        return matrix
+    cached = _PRIVATE_DENSITY.get(engine)
+    if cached is not None and cached[0] is terms:
+        return cached[1]
+    n1, n2 = engine.variance_shape
+    left = np.stack([(q * B).ravel() for q, _, B in terms])
+    right = np.stack([A.ravel() for _, A, _ in terms])
+    product = (left.T @ right).reshape(n2, n2, n1, n1)
+    matrix = product.transpose(0, 2, 1, 3).reshape(n1 * n2, n1 * n2)
+    matrix.setflags(write=False)
+    _PRIVATE_DENSITY[engine] = (terms, matrix)
+    return matrix
 
 
 class VarianceResolvent:
@@ -42,7 +71,11 @@ class VarianceResolvent:
         self.scalar = c.j
         density = engine.density if c.density_weight and engine.params.premium else ()
         self.correction = Tensor(
-            self.shape, correlation_terms(c, engine.bases), c.density_weight, density
+            self.shape,
+            correlation_terms(c, engine.bases),
+            c.density_weight,
+            density,
+            _density_matrix(engine, density),
         )
         self.coupled = bool(self.correction.terms)
         self.swapped = self.shape[0] < self.shape[1]
@@ -55,6 +88,7 @@ class VarianceResolvent:
         if self.method == "schur":
             self.T, self.V = schur(first.dense(), output="complex")
         self._shifts = OrderedDict()
+        self._contour_factors = {}
 
     def shifted(self, shift):
         """Reuse shift-specific factors across terminal states and adjoint solves."""

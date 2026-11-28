@@ -9,7 +9,10 @@ from scipy.special import gammaln
 
 from .variance_connection import connection_factor, multiplication_family
 from .variance_multiplication import (
+    _DENSE_FACTOR_MAX,
+    _as_columns,
     _factor_data,
+    _real_apply,
     sqrt_factor_action,
     unit_gram,
     variance_derivative,
@@ -78,15 +81,33 @@ class Basis:
             raise ValueError("Expected coefficients on this variance basis")
         return variance_derivative(x, self.k, self.s, transpose)
 
-    def leverage_action(self, x, transpose=False):
-        """Apply R D or its transpose without storing the dense R, D or P."""
-        x = np.asarray(x)
-        if x.ndim == 0 or x.shape[0] != self.n:
-            raise ValueError("Expected coefficients on this variance basis")
+    def _leverage_factored(self, x, transpose):
         y = x if transpose else self.differentiate(x)
         y = sqrt_factor_action(y, self.k, self.s, transpose=True)
         y = sqrt_factor_action(y, self.k, self.s).reshape(x.shape)
         return self.differentiate(y, transpose=True) if transpose else y
+
+    @cached_property
+    def _leverage_matrix(self):
+        # Below the measured crossover one cached BLAS product beats the
+        # three factored passes; above it only the factored form is kept.
+        if self.n > _DENSE_FACTOR_MAX:
+            return None
+        matrix = self._leverage_factored(np.eye(self.n), False)
+        matrix.setflags(write=False)
+        return matrix
+
+    def leverage_action(self, x, transpose=False):
+        """Apply R D or its transpose without forming P (C.13.4, C.13.8)."""
+        x = np.asarray(x)
+        if x.ndim == 0 or x.shape[0] != self.n:
+            raise ValueError("Expected coefficients on this variance basis")
+        matrix = self._leverage_matrix
+        if matrix is None:
+            return self._leverage_factored(x, transpose)
+        op = matrix.T if transpose else matrix
+        columns, _ = _as_columns(x)
+        return _real_apply(lambda z: op @ z, columns).reshape(x.shape)
 
     def boundary_columns(self):
         """Boundary coupling and first omitted columns of R and D (C.13.9)."""

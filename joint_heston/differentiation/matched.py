@@ -13,6 +13,7 @@ from ..analytical import affine
 from ..model import coefficients
 from ..spectral import Tensor
 from .arguments import argument_derivative, derivative_operator
+from .propagation import FIRST_ORDER_PAIRS, ring_propagate
 from .structural import (
     basis_value_direction,
     endpoint_direction,
@@ -93,17 +94,23 @@ def _solve(E, A, t, v, full_d, ref_d, dX, dl, reference, method, label):
         dl = (U.T @ dl[0], V.T @ dl[1])
     shape = full.shape
 
-    def run(G, dG):
+    def krylov(G, dG):
         y, dy = tangent_action(
             G.linear(), dG.linear(), X.ravel(order="F"), dX.ravel(order="F"), t
         )
-        return y.reshape(shape, order="F"), dy.reshape(shape, order="F")
+        return np.stack([y.reshape(shape, order="F"), dy.reshape(shape, order="F")])
 
-    y, dy = run(full, full_d)
+    def run(G, dG, independent):
+        if method == "reduced":
+            return krylov(G, dG)
+        # Exact one-factor Frechet (reference); dense or assembled Krylov (full).
+        return ring_propagate(FIRST_ORDER_PAIRS, [G, dG], [X, dX], t, independent)
+
+    y, dy = run(full, full_d, False)
     if method == "full":
         h, dh = 0.0, 0.0
     elif method in ("triangular", "reduced"):
-        r, dr = run(ref, ref_d)
+        r, dr = run(ref, ref_d, True)
         y -= r
         dy -= dr
         h, dh = reference()

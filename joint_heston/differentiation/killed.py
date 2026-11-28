@@ -1,5 +1,7 @@
 """Structural jets of the actual continuous killed-domain barrier solver."""
 
+from dataclasses import replace
+
 import numpy as np
 
 from ..pricing.continuous import DirichletLogBasis
@@ -30,7 +32,7 @@ def barrier_jet(
     hit = (lo is not None and x <= lo) or (hi is not None and x >= hi)
     l = lo if lo is not None else min(0.0, hi) - remote_width
     h = hi if hi is not None else max(0.0, lo) + remote_width
-    stock, fun, left, right = pricer.options._payoff(o)
+    stock, fun, _, _ = pricer.options._payoff(o)
     scale = S if stock else o.strike if o.payoff == "vanilla" else o.cash
 
     def base():
@@ -38,13 +40,20 @@ def barrier_jet(
             return Jet(np.full(len(V.v), scale * float(fun(np.asarray(x)))))
         if vanilla is not None:
             return vanilla()
-        s = pricer.options.solver(stock)
+        u, offset = o, 0.0
+        if pricer.options._parity(o):
+            # Match pricing: call = put + offset constant in natural coordinates.
+            u, offset = replace(o, kind="put"), pricer.options.parity_offset(o, S)
+        ustock, ufun, uleft, uright = pricer.options._payoff(u)
+        uscale = S if ustock else u.strike if u.payoff == "vanilla" else u.cash
+        s = pricer.options.solver(ustock)
         R = RealJet(s.generator, d, e, mixed)
-        Y = R.european_coefficients(s, o, fun, left, right)
+        Y = R.european_coefficients(s, u, ufun, uleft, uright)
         return (
-            scale
-            * np.exp(-s.generator.discount * o.maturity)
-            * R.evaluate(Y, s, x, V, left, right)
+            uscale
+            * np.exp(-s.generator.discount * u.maturity)
+            * R.evaluate(Y, s, x, V, uleft, uright)
+            + offset
         )
 
     if hit:

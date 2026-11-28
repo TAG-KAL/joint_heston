@@ -24,7 +24,7 @@ class DirectReturnFilter:
         *,
         observation_method="kernel",
         propagation="taylor",
-        jump_method="hermite",
+        jump_method="real",
     ):
         self.engine = engine
         if observation_method not in ("kernel", "directed", "compressed", "auto"):

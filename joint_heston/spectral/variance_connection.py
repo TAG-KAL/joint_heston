@@ -6,6 +6,7 @@ Trailing scalar jet components are (value, k, s, kk, ks, ss).
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.linalg import eigvalsh_tridiagonal
 from scipy.special import digamma, gammaln, polygamma
 
 from . import recurrences
@@ -225,6 +226,93 @@ def gram_jet(L):
     return gram
 
 
+# For complex tilt the factor L of B = L Lᵀ can grow exponentially while B
+# stays bounded (|B_mn(t)| <= sqrt(B_mm(Re t) B_nn(Re t))), so forming L Lᵀ
+# cancels catastrophically. The relative rounding error of the product is
+# about eps * max(|L||L|ᵀ) / max|L Lᵀ|; beyond this growth the value is
+# recomputed by real-node quadrature and jets are refused.
+_COMPLEX_TILT_GROWTH = 1e4
+_QUADRATURE_TOLERANCE = 1e-11
+_MAX_QUADRATURE_NODES = 8192
+
+
+def _unstable_tilts(L):
+    """Gram value and the complex tilts where forming L Lᵀ cancels."""
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        value = L @ L.swapaxes(-2, -1)
+        magnitude = abs(L)
+        bound = np.max(magnitude @ magnitude.swapaxes(-2, -1), axis=(-2, -1))
+        growth = bound / np.max(abs(value), axis=(-2, -1))
+    return value, ~(growth <= _COMPLEX_TILT_GROWTH)
+
+
+def _gauss_rows(n, shape, nodes):
+    """Gauss nodes and leading n rows sqrt(w_i) p_j(y_i) for gamma(shape).
+
+    The p_j are the signed orthonormal Laguerre polynomials of the basis at
+    unit scale, so the full nodes x nodes array would be the orthogonal
+    eigenvector matrix of the Jacobi matrix. Golub-Welsch weights follow from
+    w_i = 1 / sum_j p_j(y_i)^2, accumulated with a running binary rescaling.
+    """
+    j = np.arange(nodes)
+    y = eigvalsh_tridiagonal(2 * j + shape, np.sqrt(j[1:] * (shape + j[1:] - 1)))
+    rows = np.empty((n, nodes))
+    exponents = np.zeros((n, nodes), dtype=int)
+    exponent = np.zeros(nodes, dtype=int)
+    previous, current = np.zeros(nodes), np.ones(nodes)
+    total = np.ones(nodes)
+    rows[0] = current
+    for m in range(nodes - 1):
+        following = (
+            (y - 2 * m - shape) * current - np.sqrt(m * (shape + m - 1)) * previous
+        ) / np.sqrt((m + 1) * (m + shape))
+        previous, current = current, following
+        shift = np.frexp(np.maximum(abs(current), abs(previous)))[1]
+        shift = np.where(shift > 300, shift, 0)
+        if np.any(shift):
+            previous = np.ldexp(previous, -shift)
+            current = np.ldexp(current, -shift)
+            total = np.ldexp(total, -2 * shift)
+            exponent += shift
+        total += current * current
+        if m + 1 < n:
+            rows[m + 1] = current
+            exponents[m + 1] = exponent
+    # Row m equals p_m * 2**(exponents[m] - exponent) in the final scaling.
+    return y, np.ldexp(rows, exponents - exponent) / np.sqrt(total)
+
+
+def _complex_tilt_gram(n, k, s, delta, t):
+    """Stable B(t) for complex t through the real tilt Re t.
+
+    With a = 1 + s Re t and y = a V/s, the stable real-tilt factor L(Re t)
+    connects the basis to orthonormal gamma(k+delta) polynomials in y, so
+    B(t) = L(Re t) Q diag(exp(-i w y)) Qᵀ L(Re t)ᵀ with w = s Im t / a.
+    Q holds the leading n Gauss rows sqrt(w_i) p_j(y_i) for gamma(k+delta).
+    Every term is bounded, and the rule converges spectrally in its size.
+    """
+    t = np.asarray(t)
+    factor = connection_factor(n, k, s, delta, t.real, 0)[0]
+    frequency = (s * t.imag / (1 + s * t.real))[..., None, None]
+    nodes = max(2 * n + 64, 128)
+    previous = None
+    while nodes <= _MAX_QUADRATURE_NODES:
+        y, rows = _gauss_rows(n, k + delta, nodes)
+        F = factor @ rows
+        value = (F * np.exp(-1j * frequency * y)) @ F.swapaxes(-2, -1)
+        if previous is not None:
+            change = np.max(abs(value - previous), axis=(-2, -1))
+            scale = np.max(abs(value), axis=(-2, -1))
+            if np.all(change <= _QUADRATURE_TOLERANCE * scale):
+                return value
+        previous = value
+        nodes *= 2
+    raise ArithmeticError(
+        "Complex-tilt variance multiplication did not converge; "
+        "the imaginary tilt is too large for this cutoff"
+    )
+
+
 @dataclass
 class MultiplicationJet:
     """Ordinary derivatives of the projected multiplier in physical k, s and t."""
@@ -277,7 +365,25 @@ def multiplication_family(n, k, s, deltas, t, order, tilt_order=0):
             L = raise_power(L, k, s, last, t, target)
         else:
             L = connection_factor(n, k, s, power, t, target)
-        grams[power] = gram_jet(L)
+        unstable = False
+        if np.iscomplexobj(L):
+            value, unstable = _unstable_tilts(L[0])
+        if np.any(unstable):
+            if len(L) > 1:
+                raise ArithmeticError(
+                    "Complex-tilt variance multiplication derivatives lose "
+                    "accuracy to cancellation at this cutoff"
+                )
+            value[unstable] = _complex_tilt_gram(
+                n, k, s, power, np.asarray(t).reshape(value.shape[:-2])[unstable]
+            )
+            if not np.isfinite(value).all():
+                raise ArithmeticError(
+                    "Variance multiplication exceeds finite arithmetic range"
+                )
+            grams[power] = [value]
+        else:
+            grams[power] = gram_jet(L)
         last = power
     result = []
     for d in deltas:

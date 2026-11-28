@@ -76,7 +76,13 @@ def propagate_reduced(G, basis, initial, t, source=None, residual_nodes=9):
     A[:n, n] = f.ravel(order="F")
     y0 = np.r_[z.ravel(order="F"), 1.0]
     res = []
-    for s in np.linspace(0, t, residual_nodes):
-        y = (expm(s * A) @ y0)[:-1].reshape(R.shape, order="F")
+    # Uniform sample times: one step exponential reused, not expm(s A) per node.
+    times = np.linspace(0, t, residual_nodes)
+    step = expm((times[1] - times[0]) * A)
+    x = y0
+    for k in range(residual_nodes):
+        if k:
+            x = step @ x
+        y = x[:-1].reshape(R.shape, order="F")
         res.append(residual_norm(G, basis, y, source))
     return ReducedEvolution(basis.lift(y), max(res), "RESIDUAL_SAMPLED_NOT_CERTIFIED")

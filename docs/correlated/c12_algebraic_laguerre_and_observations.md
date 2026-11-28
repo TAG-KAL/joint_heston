@@ -207,7 +207,7 @@ Equating powers with $c_{-1}=c_{-2}=0$ and $c_0=F(h/2)$ yields
 
 $$(n+1)c_{n+1}=(3n+1+p)c_n+(1-3n+q)c_{n-1}+(n-1)c_{n-2}-b_0\delta_{n0}.$$
 
-The homogeneous recurrence amplifies rounding errors. At $M=12,24,40,64,96,128$ the supplied forward errors grew from $4.74\,10^{-12}$ through $6.63\,10^{-9}$, $1.88\,10^{-5}$, $0.472$, $5.59\,10^4$ to $1.88\,10^9$. The executable experiment compares this exact recurrence with independent integration. A stable backward or banded boundary-value formulation remains a research question.
+The homogeneous recurrence amplifies rounding errors. At $M=12,24,40,64,96,128$ the supplied forward errors grew from $4.74\,10^{-12}$ through $6.63\,10^{-9}$, $1.88\,10^{-5}$, $0.472$, $5.59\,10^4$ to $1.88\,10^9$. The executable experiment compares this exact recurrence with independent integration. The stable banded boundary-value formulation is C.13.15–17 (`spectral/gaussian_banded.py`, selected by `jump_method="banded"`). [C.13.15 banded Gaussian boundary problem](c13_canonical_variance_resolvents.md).
 
 ### C.12.7c — Analytical calibration derivatives
 
@@ -314,7 +314,7 @@ The second summand vanishes at $j=0$. Start with $B_{00}=1$ and use zeros outsid
 
 The endpoint regression compares against the original IV.6.2 coefficient sum for $N=8,16$ and $z=0,8i,20i$. A second check specializes the IV.6.1 generating function at a fixed terminal argument and verifies the streamed action at $N=1280$, $z=200i$, $\tau=0.25$, where the individual unscaled factors overflow double precision.
 
-For two factors, independent transitions act on separate variance axes. The resulting reference is the projection of the independent continuum semigroup. Subtracting it from the independent finite matrix exponential yields projection leakage. Subtracting the independent finite result from the correlated finite result yields the correlation response. The three contributions sum to the finite polynomial-block action. A $2\times2$ Möbius or $4\times4$ symplectic replacement for generic variance-block inverses is a C.13 research question. [Original two-endpoint derivation, IV.6](../original/04_special_functions_and_spectral_mathematics%282%29.md) · [C.8 symplectic reference](c8_mobius_and_symplectic_mathematics.md).
+For two factors, independent transitions act on separate variance axes. The resulting reference is the projection of the independent continuum semigroup. Subtracting it from the independent finite matrix exponential yields projection leakage. Subtracting the independent finite result from the correlated finite result yields the correlation response. The three contributions sum to the finite polynomial-block action. A $2\times2$ Möbius or $4\times4$ symplectic replacement for generic variance-block inverses is a C.13 research question. [Original two-endpoint derivation, IV.6](../original/04_special_functions_and_spectral_mathematics.md) · [C.8 symplectic reference](c8_mobius_and_symplectic_mathematics.md).
 
 ## C.12.14 — Observation and calibration actions
 
@@ -354,7 +354,7 @@ The ordinary automatic propagator accounts for both the dense Cayley jump coupli
 | Endpoint factors | Compare against the original coefficient sum, complex block actions and the finite projection-leakage decomposition |
 | Pricing, likelihood and calibration | Match prices, filtered and smoothed moments, scores and mixed Hessians at the same finite configuration, then measure the change when switching mark integration |
 
-The research proposal to compress only the canonical correlation response remains open for the direct observation engine. The endpoint completion API evaluates the full finite polynomial block to obtain that response. The filter's compressed observation method instead contracts the log axis exactly for specified returns. The existing `Engine.train` and `Engine.evaluate(method="reduced")` use reduced bases for transform queries. Applying the C.5.A reduced-response equations to direct observation kernels requires a separate rank and residual study for those terminal states. [C.5.A reduced correlation response](../original/c5_acceleration_supplement%282%29.md).
+The research proposal to compress only the canonical correlation response remains open for the direct observation engine. The endpoint completion API evaluates the full finite polynomial block to obtain that response. The filter's compressed observation method instead contracts the log axis exactly for specified returns. The existing `Engine.train` and `Engine.evaluate(method="reduced")` use reduced bases for transform queries. Applying the C.5.A reduced-response equations to direct observation kernels requires a separate rank and residual study for those terminal states. [C.5.A reduced correlation response](c5_acceleration_supplement.md).
 
 The reported crossover, recurrence instability and 20-node kernel speedup concern the specified experiments. The implemented shared-resolvent derivatives have finite equivalence tests. A production speedup for a 19-parameter market calibration, continuum convergence, and posterior positivity require additional evidence.
 

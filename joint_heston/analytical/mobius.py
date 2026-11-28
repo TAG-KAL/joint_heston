@@ -1,5 +1,7 @@
 """C.8 scalar Möbius reference."""
 
+import cmath
+import math
 from functools import lru_cache
 from operator import index
 
@@ -16,15 +18,93 @@ def scalar_matrix(alpha, b, c):
     return np.array([[b, c], [-alpha, 0]], complex)
 
 
-def scalar_propagator(alpha, b, c, t):
+def _scaled_hyperbolics(alpha, b, c, t):
+    """Return (d, ch, sh, log_scale) with cosh(dt/2) = e^{dt/2} ch, 2 sinh(dt/2)/d = e^{dt/2} sh.
+
+    The root d is taken with Re d >= 0. Every function used here is even in d,
+    so the sign choice is free, and then |exp(-d t)| <= 1. All exponential
+    growth sits in the scalar log_scale = (b + d) t / 2. ``t`` may be an array.
+    """
+    d = np.sqrt(complex(b * b - 4 * alpha * c))
+    if d.real < 0:
+        d = -d
+    t = np.asarray(t, float)
+    dt = d * t
+    E = np.exp(-dt)
+    ch = (1 + E) / 2
+    small = np.abs(dt) < 1e-6
+    # (1 - e^{-dt}) / d, with its series near d t = 0.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sh = np.where(small, t * (1 - dt / 2 + dt * dt / 6), -np.expm1(-dt) / d)
+    return d, ch, sh, (b + d) * t / 2
+
+
+def scaled_propagator(alpha, b, c, t):
+    """Return (M_n, log_scale) with exp(t A) = exp(log_scale) * M_n, M_n = O(1)."""
     A = scalar_matrix(alpha, b, c)
-    delta = np.sqrt(complex(b * b - 4 * alpha * c))
-    x = delta * t / 2
-    if abs(x) < 1e-6:
-        sh = t * (1 + x * x / 6 + x**4 / 120)
+    _, ch, sh, log_scale = _scaled_hyperbolics(alpha, b, c, t)
+    return ch * np.eye(2) + sh * (A - b / 2 * np.eye(2)), complex(log_scale)
+
+
+def scalar_propagator(alpha, b, c, t):
+    M, log_scale = scaled_propagator(alpha, b, c, t)
+    return np.exp(log_scale) * M
+
+
+def _log1pexp(x):
+    """Principal log(1 + e^x), evaluated without overflow for large Re x."""
+    if x.real > 0:
+        return x + cmath.log(1 + cmath.exp(-x))
+    e = cmath.exp(x)
+    return cmath.log(1 + e) if abs(e) > 1e-4 else complex(np.log1p(e))
+
+
+def _scalar_hyperbolics(d, s):
+    """Scalar (ch, sh) of _scaled_hyperbolics at one time s, for a given root d."""
+    ds = d * s
+    E = cmath.exp(-ds)
+    if abs(ds) < 1e-6:
+        return (1 + E) / 2, s * (1 - ds / 2 + ds * ds / 6)
+    return (1 + E) / 2, -complex(np.expm1(-ds)) / d
+
+
+def _base_log_branch(d, g, R, alpha, t):
+    """Continuous log of base_n(s) = [(d - g) + (d + g) e^{-ds}] / (2d) at s = t.
+
+    With r = (d + g)/(d - g) and the straight line zeta(s) = log r - d s,
+    base_n = (1 + e^zeta) / (1 + e^zeta(0)). The function zeta + log(1 + e^-zeta)
+    is continuous for Re zeta > 0 and log(1 + e^zeta) for Re zeta <= 0. Since
+    Re d >= 0, Re zeta is nonincreasing and the path changes chart at most once,
+    at s_c with Re zeta(s_c) = 0, where the two charts differ by exactly
+    2 pi i round(Im zeta(s_c) / 2 pi).
+
+    Also returns the time in [0, t] of closest approach to the nearest zero of
+    base_n (the lattice zeta = i pi (2m + 1)), or None. The caller keeps only the
+    branch and takes the modulus from the stable hyperbolic form.
+    """
+    # d -/+ g with the cancelling one through (d - g)(d + g) = -4 alpha R.
+    plus, minus = d + g, d - g
+    if abs(minus) < abs(plus):
+        minus = -4 * alpha * R / plus
     else:
-        sh = 2 * np.sinh(x) / delta
-    return np.exp(b * t / 2) * (np.cosh(x) * np.eye(2) + sh * (A - b / 2 * np.eye(2)))
+        plus = -4 * alpha * R / minus
+    if minus == 0:
+        return -d * t, None
+    if plus == 0:
+        return 0j, None
+    z0 = cmath.log(plus) - cmath.log(minus)  # any branch of log r gives the same result
+    z1 = z0 - d * t
+    if d.real > 0:
+        phase = (z0 - d * (z0.real / d.real)).imag  # Im zeta where Re zeta = 0
+    else:
+        phase = (z0 - d * t / 2).imag
+    jump = 0
+    if z0.real > 0 and z1.real <= 0:
+        jump = 2j * math.pi * round(phase / (2 * math.pi))
+    pole = 1j * math.pi * (2 * math.floor(phase / (2 * math.pi)) + 1)
+    near = min(max(((z0 - pole) * d.conjugate()).real / abs(d) ** 2, 0.0), t)
+    # base_n(0) = 1, so the constant factor (d - g)/(2d) cancels.
+    return _log1pexp(z1) + jump - _log1pexp(z0), near
 
 
 def scalar_solution(alpha, b, c, p, t):
@@ -34,34 +114,32 @@ def scalar_solution(alpha, b, c, p, t):
         alpha, float(np.real(b)), float(np.real(c)), float(np.real(p))
     ):
         raise ReferenceError("Real affine Riccati pole")
-    # Track log continuously from zero; adaptive grid checks phase increments.
-    delta = np.sqrt(complex(b * b - 4 * alpha * c))
-    n = max(12, int(t * (abs(b) + abs(delta)) * 2) + 1)
-    prev = None
-    for _ in range(8):
-        ts = np.linspace(0, t, n + 1)
-        x = delta * ts / 2
-        sh = (
-            ts * (1 + x * x / 6 + x**4 / 120)
-            if abs(delta * t) < 1e-6
-            else 2 * np.sinh(x) / delta
-        )
-        base = np.cosh(x) - (b / 2 + alpha * p) * sh
-        if not np.isfinite(base).all() or np.min(abs(base)) < 1e-13:
-            raise ReferenceError("Ill-conditioned affine denominator")
-        phase = np.unwrap(np.angle(base))
-        logy = b * t / 2 + np.log(abs(base[-1])) + 1j * phase[-1]
-        if (
-            prev is not None
-            and abs(logy - prev) < 1e-9
-            and np.max(abs(np.diff(phase))) < 0.7
-        ):
-            break
-        prev = logy
-        n *= 2
-    else:
-        raise ReferenceError("Unable to track logarithm branch reliably")
-    D = ((np.cosh(x[-1]) + b / 2 * sh[-1]) * p + c * sh[-1]) / base[-1]
+    # The Möbius denominator is y(s) = e^{bs/2}[cosh(ds/2) - (b/2 + alpha p) 2 sinh(ds/2)/d]
+    #                                 = e^{(b+d)s/2} base_n(s), base_n(0) = 1.
+    # The linear part of log y is exact and the branch of log base_n is closed
+    # form (C.8.3 continuous logarithm), so no path sampling is needed.
+    b, c, p, t = complex(b), complex(c), complex(p), float(t)
+    d = cmath.sqrt(b * b - 4 * alpha * c)
+    if d.real < 0:
+        d = -d
+    h = b / 2 + alpha * p
+    ch, sh = _scalar_hyperbolics(d, t)
+    base = ch - h * sh
+    smallest = abs(base)
+    branch = None
+    if abs(d * t) >= 1e-6:
+        branch, near = _base_log_branch(d, 2 * h, c + b * p + alpha * p * p, alpha, t)
+        if near is not None:
+            ch_n, sh_n = _scalar_hyperbolics(d, near)
+            smallest = min(smallest, abs(ch_n - h * sh_n))
+    # Below |d t| = 1e-6, base_n is (1 - ds/2)(1 - g s/2) up to O((dt)^2): a
+    # segment from 1 whose principal logarithm is continuous unless it meets 0.
+    if not (np.isfinite(base) and smallest >= 1e-13):
+        raise ReferenceError("Ill-conditioned affine denominator")
+    logy = (b + d) * t / 2 + cmath.log(base)
+    if branch is not None:
+        logy += 2j * math.pi * round((branch.imag - cmath.phase(base)) / (2 * math.pi))
+    D = ((ch + b / 2 * sh) * p + c * sh) / base
     return D, logy
 
 
@@ -84,7 +162,9 @@ def _endpoint_parameters(factor, b, c, time):
         return 0.0, 0.0, 1.0, 1.0
     if c == 0 and b == -factor.kappa_p:
         return 0.0, 0.0, np.exp(-factor.kappa_p * time), 1.0
-    (A, B), (L, F) = scalar_propagator(factor.alpha, b, c, time)
+    # Scaled entries: the common factor exp(log_scale) cancels in P and Q, and
+    # exp(b t) / G**2 = exp(b t - 2 log_scale) / G_n**2 = exp(-d t) / G_n**2.
+    (A, B), (L, F) = scaled_propagator(factor.alpha, b, c, time)[0]
     s, k = factor.s, factor.k
     G = F - s * B
     end, logF = scalar_solution(factor.alpha, b, c, 0.0, time)
@@ -93,7 +173,8 @@ def _endpoint_parameters(factor, b, c, time):
             "Endpoint transform is outside the stationary integral domain"
         )
     P, Q = 1 + (L - s * A) / (s * G), s * B / G
-    delta = np.exp(b * time) / G**2
+    d, *_ = _scaled_hyperbolics(factor.alpha, b, c, time)
+    delta = np.exp(-d * time) / G**2
     scalar = np.exp(-k * (logF + np.log1p(-s * end)))
     return -P, Q, delta, scalar
 

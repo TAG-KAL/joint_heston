@@ -201,6 +201,21 @@ def _boundary_problem(cutoff, count, seed, p, q, omitted, bounds, tol):
     return values.copy(), tail.max(axis=0), np.abs(residual), last_correction
 
 
+def _hopeless(old, old_cutoff, new, cutoff, max_cutoff, tol):
+    """Whether the observed decay of the exact-arithmetic bounds cannot reach tol.
+
+    Convergent laws decay at least geometrically in L and usually faster, so
+    extrapolating the last two bounds as A exp(-c L) to the largest auxiliary
+    cutoff is optimistic. A nondecreasing bound is reported hopeless at once.
+    """
+    if new <= tol:
+        return False
+    if old <= new:
+        return True
+    rate = np.log(old / new) / (cutoff - old_cutoff)
+    return np.log(new / tol) > rate * (max_cutoff - cutoff)
+
+
 def gaussian_banded_half(
     count, scale, mu, sigma, *, tol=5e-13, derivatives=False, max_cutoff=8192
 ):
@@ -221,7 +236,7 @@ def gaussian_banded_half(
         or tol >= 1
     ):
         raise ValueError("Invalid Gaussian recurrence parameters or controls")
-    previous = None
+    previous = last_bound = last_cutoff = None
     # Leave room for a second solve even if the caller requests a small budget.
     cutoff = min(max(32, count + 16), max(count + 1, 3, max_cutoff // 2))
     if cutoff >= max_cutoff:
@@ -252,7 +267,14 @@ def gaussian_banded_half(
                         )
                 if cutoff == max_cutoff:
                     break
-                previous = values
+                bound = max(tail.max(), residual.max())
+                if previous is not None and _hopeless(
+                    last_bound, last_cutoff, bound, cutoff, max_cutoff, tol
+                ):
+                    # Narrow displaced marks leave the tail transfer O(1) at
+                    # every cutoff. Stop doubling instead of solving to 8192.
+                    break
+                previous, last_bound, last_cutoff = values, bound, cutoff
                 cutoff = min(2 * cutoff, max_cutoff)
     except (FloatingPointError, OverflowError) as exc:
         raise ArithmeticError(

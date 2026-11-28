@@ -1,4 +1,10 @@
-"""European, Bermudan, grid-American, digital and discretely monitored barrier prices."""
+"""European, Bermudan, grid-American, digital and discretely monitored barrier prices.
+
+European vanilla calls are priced from the cash-numeraire put by exact put-call
+parity, so a call and put surface shares one propagation per maturity.
+"""
+
+from dataclasses import replace
 
 import numpy as np
 
@@ -8,12 +14,42 @@ from ..model import state
 from .realspace import EventSolver
 
 
+class _StateCache(dict):
+    """Propagated states by contract key.
+
+    A missing plain European key is built on demand, so callers that read the
+    stock-numeraire state of a parity-priced call still find it.
+    """
+
+    def __init__(self, pricer):
+        super().__init__()
+        self.pricer = pricer
+
+    def __missing__(self, key):
+        kind, payoff, T, exercise, dates, lo, hi, stock = key
+        if exercise or dates or lo is not None or hi is not None:
+            raise KeyError(key)
+        o = Option(1.0, T, kind, payoff)
+        if self.pricer._payoff(o)[0] != stock:
+            raise KeyError(key)
+        return self.pricer._european_state(o)
+
+
 class OptionPricer:
-    def __init__(self, engine, **settings):
+    """Bounded-payoff option prices on the real-space event solvers.
+
+    call_parity=True (default) prices European vanilla calls as the
+    cash-numeraire put plus S exp(-qT) - K exp(-rT): one propagation per
+    maturity for both kinds and exact parity. Derivative consumers use the
+    put's state; the offset is constant in the natural coordinates.
+    """
+
+    def __init__(self, engine, *, call_parity=True, **settings):
         self.engine = engine
+        self.call_parity = call_parity
         self.settings = settings
         self._solvers = {}
-        self._cache = {}
+        self._cache = _StateCache(self)
         self._compressors = {}
         self._compressed_cache = {}
         self.last_compression = None
@@ -38,6 +74,8 @@ class OptionPricer:
         for o in contracts:
             if not isinstance(o, Option) or o.exercise:
                 raise ValueError("Train European contracts only")
+            if self._parity(o):
+                o = replace(o, kind="put")
             stock, fun, left, right = self._payoff(o)
             s = self.solver(stock)
             a = s.terminal(fun, left, right)
@@ -78,7 +116,49 @@ class OptionPricer:
             left, right = (0.0, 1.0) if o.kind == "call" else (1.0, 0.0)
         return stock, fun, left, right
 
+    def _parity(self, o):
+        """Whether a European vanilla call is priced from the put by parity."""
+        return (
+            self.call_parity
+            and o.payoff == "vanilla"
+            and o.kind == "call"
+            and not o.exercise
+            and self.solver(False).generator.return_weight == 1
+        )
+
+    def parity_offset(self, o, S):
+        """C - P = S exp(-qT) - K exp(-rT); the Q forward is a martingale."""
+        P = self.engine.params
+        return S * np.exp(-P.q * o.maturity) - o.strike * np.exp(-P.r * o.maturity)
+
+    def _european_state(self, o):
+        """Propagated plain European state, chained from an earlier maturity.
+
+        The affine source is time-independent, so the semigroup carries a cached
+        state at T0 < T to T with one propagation over T - T0.
+        """
+        stock, fun, left, right = self._payoff(o)
+        T = o.maturity
+        key = (o.kind, o.payoff, T, (), (), None, None, stock)
+        if key in self._cache:
+            return self._cache[key]
+        solver = self.solver(stock)
+        earlier = [
+            k[2]
+            for k in self._cache
+            if len(k) == 8 and k[:2] == key[:2] and k[3:] == key[3:] and k[2] < T
+        ]
+        if earlier:
+            T0 = max(earlier)
+            s = solver.propagate(self._cache[(*key[:2], T0, *key[3:])], T - T0)
+        else:
+            s = solver.propagate(solver.terminal(fun, left, right), T)
+        self._cache[key] = s
+        return s
+
     def _value(self, o, S, v, barrier=None):
+        if barrier is None and self._parity(o):
+            return self._value(replace(o, kind="put"), S, v) + self.parity_offset(o, S)
         stock, fun, left, right = self._payoff(o)
         solver = self.solver(stock)
         x = np.log(S / o.strike)
@@ -126,7 +206,9 @@ class OptionPricer:
             return scale * solver.value(
                 BoundedState(disc * r.coefficients, disc * left, disc * right), x, v
             )
-        if key not in self._cache:
+        if not o.exercise and not dates:
+            self._european_state(o)
+        elif key not in self._cache:
             s = solver.terminal(fun, left, right)
             last = T
             for t in sorted(set(o.exercise + dates) - {0}, reverse=True):
@@ -208,7 +290,17 @@ class OptionPricer:
         raise TypeError("Unsupported contract")
 
     def surface(self, contracts, S, v):
-        return np.array([self.price(o, S, v) for o in contracts])
+        # Ascending maturities let each European state chain from the last.
+        order = sorted(
+            range(len(contracts)),
+            key=lambda i: (
+                contracts[i].maturity if isinstance(contracts[i], Option) else np.inf
+            ),
+        )
+        out = np.empty(len(contracts))
+        for i in order:
+            out[i] = self.price(contracts[i], S, v)
+        return out
 
     def bounded_european(
         self, payoff, S, K, tau, v, left, right, stock=False, breaks=()
