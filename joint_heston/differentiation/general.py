@@ -1,12 +1,13 @@
 """Natural-coordinate tangent of the entire canonical finite generator.
-Includes differentiated Gauss-Jacobi/Laguerre density quadrature and restricted chart.
+Includes differentiated outer Gauss-Jacobi density quadrature and inner Gram factors and restricted chart.
 """
 
 import numpy as np
 
 from ..model import Coefficients, coefficients
 from ..spectral import Tensor
-from .quadrature import jacobi_rule, multiply_direction
+from ..spectral.density import density_batches
+from .quadrature import jacobi_rule, multiply_direction_family
 from .structural import basis_direction
 
 
@@ -101,31 +102,35 @@ def density_direction(E, dk, ds, dpi, dM, dH):
     pi = P.premium
     _, _, _, M, H = P.density_matrices
     out = []
-    for xx, ww, dxx, dww in zip(x, w, dx, dw):
-        t = scale * xx / (1 - xx)
-        dt = dscale * xx / (1 - xx) + scale * dxx / (1 - xx) ** 2
-        fac = scale / (1 - xx) ** ks
-        weight = ww * fac
-        dweight = dww * fac + weight * (
-            dscale / scale - dks * np.log(1 - xx) + ks * dxx / (1 - xx)
-        )
-        C = 2 * pi * M + pi * pi * t * H
-        dC = (
-            2 * dpi * M
-            + 2 * pi * dM
-            + (2 * pi * dpi * t + pi * pi * dt) * H
-            + pi * pi * t * dH
-        )
-        A = weight * C
-        dA = dweight * C + weight * dC
-        U = [multiply_direction(a, j, t, dk[0], ds[0], dt) for j in (0, 0.5, 1)]
-        V = [multiply_direction(b, j, t, dk[1], ds[1], dt) for j in (0, 0.5, 1)]
-        for i, j, k, l, f in ((0, 0, 2, 0, 1), (1, 1, 0, 2, 1), (0, 1, 1, 1, 2)):
-            X, dX = U[k]
-            Y, dY = V[l]
-            out.extend(
-                [(f * dA[i, j], X, Y), (f * A[i, j], dX, Y), (f * A[i, j], X, dY)]
+    ts = scale * x / (1 - x)
+    dts = dscale * x / (1 - x) + scale * dx / (1 - x) ** 2
+    fac = scale / (1 - x) ** ks
+    weights = w * fac
+    dweights = dw * fac + weights * (
+        dscale / scale - dks * np.log(1 - x) + ks * dx / (1 - x)
+    )
+    for block in density_batches(len(x), E.bases, fields=3):
+        U, V = [
+            multiply_direction_family(bas, (0, 0.5, 1), ts[block], k, s, dts[block])
+            for bas, k, s in zip(E.bases, dk, ds)
+        ]
+        for row, idx in enumerate(range(block.start, block.stop)):
+            t, dt = ts[idx], dts[idx]
+            C = 2 * pi * M + pi * pi * t * H
+            dC = (
+                2 * dpi * M
+                + 2 * pi * dM
+                + (2 * pi * dpi * t + pi * pi * dt) * H
+                + pi * pi * t * dH
             )
+            A = weights[idx] * C
+            dA = dweights[idx] * C + weights[idx] * dC
+            for i, j, k, l, f in ((0, 0, 2, 0, 1), (1, 1, 0, 2, 1), (0, 1, 1, 1, 2)):
+                X, dX = (v[row] for v in U[k])
+                Y, dY = (v[row] for v in V[l])
+                out.extend(
+                    [(f * dA[i, j], X, Y), (f * A[i, j], dX, Y), (f * A[i, j], X, dY)]
+                )
     return out
 
 

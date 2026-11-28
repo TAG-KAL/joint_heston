@@ -3,20 +3,30 @@ Cash and stock numeraires permit bounded vanilla/digital payoffs. Discrete event
 are projected with split real-space quadrature. No Fourier inversion.
 """
 
-import itertools
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, expm_multiply
-from scipy.special import gammaln, ndtr, roots_genlaguerre, roots_legendre
+from scipy.special import gammaln, ndtr, roots_genlaguerre
 
 from ..direct import LogLaguerre, Tensor3
 from ..model import Arguments, state
 
 
 class RealGenerator:
+    _auto_matrix_budget = 32 * 1024**2
+
     def __init__(
-        self, engine, log, measure="Q", stock=False, jump_nodes=48, return_weight=1.0
+        self,
+        engine,
+        log,
+        measure="Q",
+        stock=False,
+        jump_nodes=48,
+        return_weight=1.0,
+        *,
+        propagation="taylor",
     ):
         if (
             not 0 <= return_weight <= 1
@@ -27,6 +37,16 @@ class RealGenerator:
             and measure != "Q"
         ):
             raise ValueError("Unknown numeraire")
+        if propagation not in (
+            "taylor",
+            "contour",
+            "matrix_free_contour",
+            "krylov",
+            "matrix_free_krylov",
+            "raw",
+            "auto",
+        ):
+            raise ValueError("Unknown propagation backend")
         self.engine = engine
         self.log = log
         self.measure = measure
@@ -35,8 +55,10 @@ class RealGenerator:
         self.return_weight = return_weight
         P = engine.params
         a, b = engine.bases
-        I, J, K = np.eye(a.n), np.eye(b.n), np.eye(log.dim)
-        D, H = return_weight * log.D1, return_weight**2 * log.D2
+        I, J = np.eye(a.n), np.eye(b.n)
+        self.shape = (a.n, b.n, log.dim)
+        self.size = a.n * b.n * log.dim
+        self._replacement = None
         sig = P.arr("sigma")
         eta = P.arr("eta")
         d12 = P.b * sig.prod()
@@ -57,55 +79,237 @@ class RealGenerator:
             self.mu += P.sigma_j**2
         self.discount = P.q if stock else P.r if measure == "Q" else 0.0
         self.var_terms = [(0.5, va, J), (0.5, I, vb), (P.a, a.R, b.R)]
-        # Physical convention omits cross term in log drift. Share measure adds full covariance.
-        vterms = [
-            (
-                q,
-                (
-                    A,
-                    B,
-                    H + (-1 + 2 * stock) * D
-                    if measure == "Q"
-                    else H - D
-                    if i < 2
-                    else H,
-                ),
+        if isinstance(log, LogLaguerre):
+            self.jump_translation = log.gaussian_operator(
+                return_weight * self.mu, return_weight * P.sigma_j, jump_nodes
             )
-            for i, (q, A, B) in enumerate(self.var_terms)
-        ]
-        self.G = Tensor3(
-            (a.n, b.n, log.dim),
-            [
-                (1, (G[0].real, J, K)),
-                (1, (I, G[1].real, K)),
-                (d12, (a.P, b.P, K)),
-                (self.drift, (I, J, D)),
-                (
-                    self.lam,
-                    (
-                        I,
-                        J,
-                        (
-                            log.gaussian_jump(
-                                return_weight * self.mu,
-                                return_weight * P.sigma_j,
-                                jump_nodes,
-                            )
-                            - K
-                            if return_weight != 0
-                            else np.zeros_like(K)
-                        ),
-                    ),
-                ),
-            ]
-            + vterms
-            + [(q, (A, B, D + stock * K)) for q, A, B in cross],
-        )
+        self.variance_terms = [(1, G[0].real, J), (1, I, G[1].real), (d12, a.P, b.P)]
+        self.leverage_terms = cross
+        self.propagation = propagation
+        self.last_contour = None
         self.one = np.outer(I[:, 0], J[:, 0])
         self.var = (
             np.outer(va[:, 0], J[:, 0])
             + np.outer(I[:, 0], vb[:, 0])
             + 2 * P.a * np.outer(a.R[:, 0], b.R[:, 0])
+        )
+
+    @cached_property
+    def jump_matrix(self):
+        if isinstance(self.log, LogLaguerre):
+            return self.jump_translation.matrix
+        if self.return_weight == 0:
+            return np.eye(self.log.dim)
+        return self.log.gaussian_jump(
+            self.return_weight * self.mu,
+            self.return_weight * self.engine.params.sigma_j,
+            self.jump_nodes,
+        )
+
+    @cached_property
+    def _native_tensor(self):
+        a, b, d = self.shape
+        I, J, K = np.eye(a), np.eye(b), np.eye(d)
+        D = self.return_weight * self.log.D1
+        H = self.return_weight**2 * self.log.D2
+        vterms = []
+        # The P log drift omits the cross-factor variance term.
+        for i, (q, A, B) in enumerate(self.var_terms):
+            drift = -1 + 2 * self.stock if self.measure == "Q" else -int(i < 2)
+            vterms.append((q, (A, B, H + drift * D)))
+        return Tensor3(
+            self.shape,
+            [
+                *((q, (A, B, K)) for q, A, B in self.variance_terms),
+                (self.drift, (I, J, D)),
+                (self.lam, (I, J, self.jump_matrix - K)),
+            ]
+            + vterms
+            + [(q, (A, B, D + self.stock * K)) for q, A, B in self.leverage_terms],
+        )
+
+    @property
+    def G(self):
+        """Native tensor used by Taylor propagation and legacy operator callers."""
+        return self._native_tensor if self._replacement is None else self._replacement
+
+    @G.setter
+    def G(self, value):
+        self._replacement = (
+            None if value is self.__dict__.get("_native_tensor") else value
+        )
+        self.__dict__.pop("canonical", None)
+
+    @property
+    def _structured(self):
+        return self._replacement is None and isinstance(self.log, LogLaguerre)
+
+    @cached_property
+    def _raw_trace(self):
+        # Dx is skew-symmetric. The remaining Kronecker products factor
+        # into traces of variance matrices and scalar log-space traces.
+        def variance_trace(terms):
+            return sum(q * np.trace(A) * np.trace(B) for q, A, B in terms)
+
+        a, b, d = self.shape
+        trace = d * (
+            variance_trace(self.variance_terms)
+            + self.stock * variance_trace(self.leverage_terms)
+        )
+        trace -= (
+            self.return_weight**2
+            * variance_trace(self.var_terms)
+            * self.log.weak_spectrum.sum()
+        )
+        if self.lam and self.return_weight:
+            trace += (
+                a
+                * b
+                * self.lam
+                * (self.jump_translation.cayley_diagonal().real.sum() - d)
+            )
+        return trace
+
+    @cached_property
+    def canonical(self):
+        from ..numerics.canonical import CanonicalGenerator
+
+        if not self._structured:
+            raise ValueError(
+                "Canonical decomposition requires the unmodified two-sided Laguerre generator"
+            )
+        return CanonicalGenerator(self)
+
+    def raw_action(self, x, adjoint=False):
+        """Separable variance actions and cumulative log derivatives (native basis)."""
+        if not self._structured:
+            raise ValueError("Raw action requires the original Laguerre generator")
+        a, b, d = self.shape
+        X = np.asarray(x).reshape(d, b, a, -1).transpose(0, 3, 1, 2)
+
+        def variance(terms, V):
+            return sum(
+                q * ((B.T if adjoint else B) @ V @ (A if adjoint else A.T))
+                for q, A, B in terms
+            )
+
+        rw = self.return_weight
+        first = (-rw if adjoint else rw) * self.log.differentiate(X)
+        second = rw**2 * self.log.differentiate(X, 2)
+        Y = variance(self.variance_terms, X) + self.drift * first
+        Y += variance(self.leverage_terms, first + int(self.stock) * X)
+        Y += variance(self.var_terms, second)
+        Y += (-1 + 2 * int(self.stock)) * variance(
+            self.var_terms if self.measure == "Q" else self.var_terms[:2], first
+        )
+        if self.lam and rw:
+            jump = self.jump_translation.transpose if adjoint else self.jump_translation
+            Y += self.lam * (jump.apply(X.reshape(d, -1)).reshape(X.shape) - X)
+        return Y.transpose(0, 2, 3, 1).reshape(x.shape)
+
+    def _raw_exponential(self, X, t, adjoint, source):
+        size = self.size
+        initial = X.reshape(size, -1)
+        extra = 0
+        if source is not None:
+            source = np.asarray(source).reshape(size, -1)
+            extra = source.shape[1]
+            initial = np.vstack(
+                [initial, np.broadcast_to(np.eye(extra), (extra, initial.shape[1]))]
+            )
+
+        def action(x, transpose=False):
+            v = x.reshape(size + extra, -1)
+            y = self.raw_action(v[:size], adjoint != transpose)
+            if extra:
+                if transpose:
+                    return np.vstack([y, source.T @ v[:size]]).reshape(x.shape)
+                y += source @ v[size:]
+                return np.vstack([y, np.zeros_like(v[size:])]).reshape(x.shape)
+            return y.reshape(x.shape)
+
+        op = LinearOperator(
+            (size + extra,) * 2,
+            matvec=action,
+            matmat=action,
+            rmatvec=lambda x: action(x, True),
+            rmatmat=lambda x: action(x, True),
+            dtype=float,
+        )
+        return expm_multiply(t * op, initial, traceA=t * self._raw_trace)[
+            :size
+        ].reshape(X.shape)
+
+    def use_contour(self, rhs_count):
+        if not self._structured:
+            return False
+        return self.propagation in ("contour", "matrix_free_contour") or (
+            self.propagation == "auto"
+            and rhs_count > 1
+            and self.size > 384
+            and self._assembled_canonical_bytes <= self._auto_matrix_budget
+        )
+
+    @property
+    def _assembled_canonical_bytes(self):
+        d = self.log.dim
+        n = self.shape[0] * self.shape[1]
+        return 16 * d * (d + n**2)
+
+    @property
+    def _canonical_backend(self):
+        if self.propagation in ("matrix_free_contour", "matrix_free_krylov") or (
+            self.propagation in ("contour", "krylov")
+            and self._assembled_canonical_bytes > self._auto_matrix_budget
+        ):
+            return self.canonical.matrix_free
+        return self.canonical
+
+    def contour_components(self, initial, time, *, shared_directions=1, **options):
+        """Use shared shifts for native (Taylor component, state, RHS) arrays."""
+        if not self.use_contour(initial.shape[-1] * shared_directions):
+            return None
+        from ..numerics.structured_exponential import contour_action
+
+        self.last_contour = None
+        try:
+            values, self.last_contour = contour_action(
+                self._canonical_backend, time, initial, **options
+            )
+            return values
+        except (ArithmeticError, np.linalg.LinAlgError):
+            if self.propagation != "auto":
+                raise
+            return None
+
+    def structured_action(self, X, time, adjoint=False, source=None):
+        if not self._structured:
+            return None
+        if self.propagation == "raw" or (
+            self.propagation == "auto"
+            and self.log.dim**2 * 8 > self._auto_matrix_budget
+        ):
+            return self._raw_exponential(X, time, adjoint, source)
+        if self.propagation in ("krylov", "matrix_free_krylov"):
+            from ..numerics.structured_exponential import krylov_action
+
+            return krylov_action(
+                self._canonical_backend, time, X, source, adjoint=adjoint
+            )
+        columns = X.reshape(1, self.size, -1)
+        forcing = None if source is None else source.reshape(1, self.size, -1)
+        y = self.contour_components(columns, time, sources=forcing, adjoint=adjoint)
+        return None if y is None else y.reshape(X.shape)
+
+    def exponential(self, X, time, adjoint=False):
+        if not np.isfinite(time) or time < 0:
+            raise ValueError("Nonnegative finite duration required")
+        y = self.structured_action(X, time, adjoint)
+        if y is not None:
+            return y
+        op = self.G.operator()
+        return expm_multiply(
+            time * (op.T if adjoint else op), X, traceA=time * self.G.trace
         )
 
     def evolve(self, X, t):
@@ -115,17 +319,12 @@ class RealGenerator:
             return X.copy()
         # Small stiff killed-domain matrices are cheaper via dense Pade exponential.
         # Beyond this memory budget remain matrix-free.
-        if self.G.size <= 600 and hasattr(self.log, "lo"):
+        if self.size <= 600 and hasattr(self.log, "lo"):
             from scipy.linalg import expm
 
-            A = sum(
-                (q * np.kron(c, np.kron(b, a)) for q, (a, b, c) in self.G.terms),
-                np.zeros((self.G.size,) * 2),
-            )
-            return (expm(t * A) @ X.ravel(order="F")).reshape(self.G.shape, order="F")
-        return expm_multiply(
-            t * self.G.linear(), X.ravel(order="F"), traceA=t * self.G.trace
-        ).reshape(self.G.shape, order="F")
+            A = self.G.dense()
+            return (expm(t * A) @ X.ravel(order="F")).reshape(self.shape, order="F")
+        return self.exponential(X.ravel(order="F"), t).reshape(self.shape, order="F")
 
 
 @dataclass
@@ -149,17 +348,20 @@ class EventSolver:
         extent=None,
         stock=False,
         return_weight=1.0,
+        jump_method="hermite",
+        propagation="taylor",
     ):
         if anchor_width <= 0 or quad_nodes < 8:
             raise ValueError("Invalid event quadrature")
         self.engine = engine
-        self.log = LogLaguerre(log_modes, log_scale)
+        self.log = LogLaguerre(log_modes, log_scale, jump_method)
         self.generator = RealGenerator(
             engine,
             self.log,
             stock=stock,
             jump_nodes=jump_nodes,
             return_weight=return_weight,
+            propagation=propagation,
         )
         self.width = anchor_width
         self.nodes = quad_nodes
@@ -178,22 +380,15 @@ class EventSolver:
         return left + (right - left) * ndtr(np.asarray(x) / self.width)
 
     def quadrature(self, breaks=()):
-        nodes, weights = roots_legendre(self.nodes)
         edges = sorted(
             set(
                 [-self.extent, 0.0, self.extent]
                 + [float(t) for t in breaks if -self.extent < t < self.extent]
             )
         )
-        xs = []
-        ws = []
-        for a, b in itertools.pairwise(edges):
-            xs.extend((a + b) / 2 + (b - a) / 2 * nodes)
-            ws.extend((b - a) / 2 * weights)
-        x = np.asarray(xs)
-        w = np.asarray(ws)
-        L = np.column_stack([self.log.values(t) for t in x])
-        return x, w, L
+        return tuple(
+            array.copy() for array in self.log.split_quadrature(self.nodes, edges)
+        )
 
     def terminal(self, fun, left, right, breaks=()):
         x, w, L = self.quadrature(breaks)
@@ -244,7 +439,7 @@ class EventSolver:
 
     def source(self, left, right):
         if left == right:
-            return np.zeros(self.generator.G.shape)
+            return np.zeros(self.generator.shape)
         x, w, L = self.quadrature()
         a = self.width
         g = self.generator
@@ -264,25 +459,17 @@ class EventSolver:
             raise ValueError("Negative interval")
         if t == 0:
             return s
-        G = self.generator.G
         f = self.source(s.left, s.right).ravel(order="F")
-        n = G.size
-
-        def mv(x):
-            x = x.ravel()
-            return np.r_[G.action(x[:-1]) + f * x[-1], 0.0]
-
-        def rmv(x):
-            x = x.ravel()
-            return np.r_[G.action(x[:-1], True), f @ x[:-1]]
-
-        op = LinearOperator((n + 1, n + 1), matvec=mv, rmatvec=rmv, dtype=float)
+        initial = s.coefficients.ravel(order="F")
+        y = self.generator.structured_action(initial, t, source=f)
+        if y is None:
+            G = self.generator.G
+            y = expm_multiply(
+                t * G.affine_operator(f), np.r_[initial, 1.0], traceA=t * G.trace
+            )[:-1]
         discount = np.exp(-self.generator.discount * t)
-        y = expm_multiply(
-            t * op, np.r_[s.coefficients.ravel(order="F"), 1.0], traceA=t * G.trace
-        )[:-1]
         return BoundedState(
-            discount * y.reshape(G.shape, order="F"),
+            discount * y.reshape(self.generator.shape, order="F"),
             discount * s.left,
             discount * s.right,
         )
@@ -295,47 +482,18 @@ class EventSolver:
             return list(states)
         if not states:
             return []
-        G = self.generator.G
-        n = G.size
         f = self.source(0.0, 1.0).ravel(order="F")
-
-        def action(X, adj=False):
-            X = np.asarray(X)
-            isvector = X.ndim == 1
-            X = X.reshape(n + 1, -1)
-            Y = np.zeros_like(X)
-            U = X[:-1].reshape(G.shape + (X.shape[1],), order="F")
-            V = np.zeros_like(U)
-            for q, abc in G.terms:
-                Z = U
-                for axis, A in enumerate(abc):
-                    Z = np.moveaxis(
-                        np.tensordot(A.T if adj else A, Z, axes=(1, axis)), 0, axis
-                    )
-                V += q * Z
-            Y[:-1] = V.reshape(n, -1, order="F")
-            if adj:
-                Y[-1] = f @ X[:-1]
-            else:
-                Y[:-1] += f[:, None] * X[-1]
-            return Y.ravel() if isvector else Y
-
-        op = LinearOperator(
-            (n + 1, n + 1),
-            matvec=action,
-            rmatvec=lambda x: action(x, True),
-            matmat=action,
-            rmatmat=lambda x: action(x, True),
-            dtype=float,
-        )
         x = np.column_stack(
             [np.r_[s.coefficients.ravel(order="F"), s.right - s.left] for s in states]
         )
-        y = expm_multiply(t * op, x, traceA=t * G.trace)
+        y = self.generator.structured_action(x[:-1], t, source=f[:, None] * x[-1])
+        if y is None:
+            G = self.generator.G
+            y = expm_multiply(t * G.affine_operator(f), x, traceA=t * G.trace)[:-1]
         disc = np.exp(-self.generator.discount * t)
         return [
             BoundedState(
-                disc * y[:-1, j].reshape(G.shape, order="F"),
+                disc * y[:, j].reshape(self.generator.shape, order="F"),
                 disc * s.left,
                 disc * s.right,
             )

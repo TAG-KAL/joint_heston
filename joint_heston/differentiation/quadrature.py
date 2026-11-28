@@ -4,9 +4,6 @@ The eigenvector derivative fixes the weight derivative; no parameter differencin
 
 import numpy as np
 from scipy.linalg import eigh_tridiagonal
-from scipy.special import digamma, gammaln
-
-from .structural import basis_value_direction
 
 
 def rule(diag, off, dd, do, mass, dmass):
@@ -45,24 +42,12 @@ def jacobi_rule(n, k, dk):
 
 
 def multiply_direction(b, delta, t, dk, ds, dt=0.0):
-    x, w, dx, dw = laguerre_rule(b.n, b.k + delta, dk)
-    scale = 1 + b.s * t
-    dscale = ds * t + b.s * dt
-    v = b.s * x / scale
-    dv = ds * x / scale + b.s * dx / scale - v * dscale / scale
-    L = b.values(v)
-    dL = basis_value_direction(b, v, dk, ds) + (b.D.T @ L) * dv
-    pref = np.exp(
-        delta * np.log(b.s)
-        + gammaln(b.k + delta)
-        - gammaln(b.k)
-        - (b.k + delta) * np.log(scale)
+    return multiply_direction_family(b, (delta,), t, dk, ds, dt)[0]
+
+
+def multiply_direction_family(b, powers, t, dk, ds, dt):
+    direction = dk, ds, dt
+    jets = b.multiplication_family(
+        powers, t, int(any(np.any(x) for x in direction)), int(np.any(dt))
     )
-    dp = pref * (
-        delta * ds / b.s
-        + dk * (digamma(b.k + delta) - digamma(b.k) - np.log(scale))
-        - (b.k + delta) * dscale / scale
-    )
-    B = (L * w) @ L.T
-    dB = (dL * w) @ L.T + (L * dw) @ L.T + (L * w) @ dL.T
-    return pref * B, dp * B + pref * dB
+    return [(jet.value, jet.first(direction)) for jet in jets]

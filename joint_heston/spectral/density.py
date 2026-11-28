@@ -25,20 +25,32 @@ def density_quadrature(P, bases, nodes=48):
     return out
 
 
+def density_batches(nodes, bases, fields=1):
+    """Outer node blocks that bound temporary connection-factor storage."""
+    width = max(1, (2**19) // (fields * max(b.n for b in bases) ** 2))
+    for start in range(0, nodes, width):
+        yield slice(start, min(nodes, start + width))
+
+
 def density_terms(P, bases, nodes=48):
     """Laplace projection (C.9.6), Jacobi-weighted compactification of [0,infinity)."""
     b1, b2 = bases
     out = []
-    for t, A in density_quadrature(P, bases, nodes):
-        B1 = [b1.multiply(d, t) for d in (0, 0.5, 1)]
-        B2 = [b2.multiply(d, t) for d in (0, 0.5, 1)]
-        out.extend(
-            [
-                (A[0, 0], B1[2], B2[0]),
-                (A[1, 1], B1[0], B2[2]),
-                (2 * A[0, 1], B1[1], B2[1]),
-            ]
-        )
+    grid = density_quadrature(P, bases, nodes)
+    # Limit temporary factor arrays to batches when requesting many nodes.
+    for block in density_batches(len(grid), bases):
+        ts, weights = zip(*grid[block])
+        ts = np.array(ts)
+        left = [jet.value for jet in b1.multiplication_family((0, 0.5, 1), ts)]
+        right = [jet.value for jet in b2.multiplication_family((0, 0.5, 1), ts)]
+        for i, A in enumerate(weights):
+            out.extend(
+                [
+                    (A[0, 0], left[2][i], right[0][i]),
+                    (A[1, 1], left[0][i], right[2][i]),
+                    (2 * A[0, 1], left[1][i], right[1][i]),
+                ]
+            )
     return out
 
 

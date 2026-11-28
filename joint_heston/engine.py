@@ -1,6 +1,6 @@
 """Completed conditional transform. All numerical results are finite-cutoff estimates."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import roots_legendre
@@ -16,6 +16,7 @@ from .spectral import (
     generators,
     reduced_bases,
 )
+from .spectral.laguerre import cutoff_setting, variance_cutoffs
 
 
 @dataclass
@@ -25,7 +26,7 @@ class Result:
     correction: complex | None
     certificate: object
     method: str
-    cutoff: int
+    cutoff: int | tuple[int, int]
     rank: int | None = None
     notes: str = "Finite cutoff; continuum convergence unverified."
 
@@ -33,17 +34,32 @@ class Result:
 class Engine:
     def __init__(self, params, n=16, density_nodes=48, allow_unclassified=False):
         self.params = params
-        self.n = int(n)
+        self.variance_shape = variance_cutoffs(n)
+        n1, n2 = self.variance_shape
+        self.variance_size = n1 * n2
+        self.cutoff = cutoff_setting(self.variance_shape)
         self.density_nodes = int(density_nodes)
         self.allow_unclassified = allow_unclassified
-        if self.n < 1 or self.density_nodes < 1:
+        if self.density_nodes < 1:
             raise ValueError("Invalid cutoff or quadrature order")
-        self.bases = tuple(Basis(f.k, f.s, self.n) for f in params.factors)
+        self.bases = tuple(
+            Basis(f.k, f.s, m) for f, m in zip(params.factors, self.variance_shape)
+        )
         self._density = None
+        self._density_matrix = None
         self.reduction = None
         self._operator_cache = {}
+        self._resolvent_cache = {}
         self._response_cache = {}
         self._full_cache = {}
+
+    @property
+    def n(self):
+        """Common cutoff for algorithms requiring a square variance basis."""
+        n1, n2 = self.variance_shape
+        if n1 != n2:
+            raise ValueError("This operation requires equal variance cutoffs")
+        return n1
 
     @property
     def density(self):
@@ -51,24 +67,53 @@ class Engine:
             self._density = density_terms(self.params, self.bases, self.density_nodes)
         return self._density
 
+    def density_projection(self, weight):
+        if weight == 0 or self.params.premium == 0:
+            return (), None
+        terms = self.density
+        if self.variance_size <= 24**2 and self._density_matrix is None:
+            # Sum products via a matrix multiply over quadrature terms, then
+            # interleave row and column indices for column-major vectorization.
+            n1, n2 = self.variance_shape
+            left = np.stack([(q * B).ravel() for q, _, B in terms])
+            right = np.stack([A.ravel() for _, A, _ in terms])
+            product = (left.T @ right).reshape(n2, n2, n1, n1)
+            matrix = product.transpose(0, 2, 1, 3).reshape(
+                self.variance_size, self.variance_size
+            )
+            matrix.setflags(write=False)
+            self._density_matrix = matrix
+        return terms, self._density_matrix
+
     def operators(self, args):
         if args not in self._operator_cache:
             c = coefficients(self.params, args)
             # Avoid retaining many copies of the rational terms; shared single-factor arrays.
             if len(self._operator_cache) >= 128:
                 self._operator_cache.pop(next(iter(self._operator_cache)))
+            projection = self.density_projection(c.density_weight)
             self._operator_cache[args] = (
                 c,
-                generators(
-                    self.params,
-                    c,
-                    self.bases,
-                    self.density
-                    if c.density_weight != 0 and self.params.premium != 0
-                    else (),
-                ),
+                generators(self.params, c, self.bases, *projection),
             )
         return self._operator_cache[args]
+
+    def variance_resolvent(self, args, method="auto"):
+        """C.13 canonical variance operator with reusable shifted solvers.
+
+        Example: engine.variance_resolvent(args).shifted(zeta).solve(F) for
+        coefficient arrays with leading axes (N1,N2). Terminal loadings p
+        affect F only and share the generator's cached Schur decomposition.
+        """
+        from .numerics.variance_resolvent import VarianceResolvent
+
+        key = (replace(args, p=(0, 0)), method)
+        if key not in self._resolvent_cache:
+            solver = VarianceResolvent(self, key[0], method)
+            if len(self._resolvent_cache) == 4:
+                self._resolvent_cache.pop(next(iter(self._resolvent_cache)))
+            self._resolvent_cache[key] = solver
+        return self._resolvent_cache[key]
 
     def initial(self, p):
         return np.outer(*(b.project(d) for b, d in zip(self.bases, p)))
@@ -128,7 +173,7 @@ class Engine:
                 None,
                 cert,
                 "exact",
-                self.n,
+                self.cutoff,
                 notes="Zero duration",
             )
         c = coefficients(self.params, args)
@@ -145,7 +190,7 @@ class Engine:
                 0j,
                 cert,
                 "exact",
-                self.n,
+                self.cutoff,
                 notes="Constant solution",
             )
         C, D = affine(self.params, c, args.p, tau) if method != "full" else (None, None)
@@ -156,7 +201,13 @@ class Engine:
             and (c.density_weight == 0 or self.params.premium == 0)
         ):
             return Result(
-                h0, h0, 0j, cert, "exact_affine", self.n, notes="Decoupled operator"
+                h0,
+                h0,
+                0j,
+                cert,
+                "exact_affine",
+                self.cutoff,
+                notes="Decoupled operator",
             )
         c, (full, ref, cross, _) = self.operators(args)
         l1, l2 = self.evaluation(v)
@@ -164,7 +215,7 @@ class Engine:
         rank = None
         if method == "full":
             y = self.full_solution(args, tau)
-            return Result(l1 @ y @ l2, None, None, cert, method, self.n)
+            return Result(l1 @ y @ l2, None, None, cert, method, self.cutoff)
         if method == "triangular":
             W = self.response(args, tau)
         elif method == "reduced":
@@ -201,7 +252,7 @@ class Engine:
                     )
                 W += w * full.propagate(source, tau - s)
         corr = l1 @ W @ l2
-        return Result(h0 + corr, h0, corr, cert, method, self.n, rank)
+        return Result(h0 + corr, h0, corr, cert, method, self.cutoff, rank)
 
     def compare(self, args, tau, v, larger_n, method="triangular"):
         a = self.evaluate(args, tau, v, method)

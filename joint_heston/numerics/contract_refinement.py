@@ -14,6 +14,7 @@ from ..contracts.extended import (
 )
 from ..engine import Engine
 from ..pricing.unified import PricingEngine
+from ..spectral.laguerre import cutoff_setting
 from .adaptive import AccuracyResult
 
 
@@ -28,13 +29,16 @@ def refine_contract(pricer, c, S, v, atol=1e-3, rtol=1e-3, levels=3, controls=No
     settings = pricer.settings.copy()
     kwargs = dict(controls or {})
     m = settings.get("log_modes", 20)
-    n = E.n
     hist = []
     prev = None
     passes = 0
     diff = np.inf
     if isinstance(c, American):
-        if kwargs.get("american_method", "penalty") in ("obstacle", "implicit"):
+        if kwargs.get("american_method", "penalty") in (
+            "obstacle",
+            "implicit",
+            "lifted",
+        ):
             kwargs.setdefault("exercise_steps", 16)
             kwargs.setdefault("collocation_points", 41)
             kwargs.setdefault("max_dim", 900)
@@ -91,7 +95,8 @@ def refine_contract(pricer, c, S, v, atol=1e-3, rtol=1e-3, levels=3, controls=No
         return val, detail
 
     for i in range(levels):
-        nn = n + i * max(1, n // 3)
+        shape = tuple(n + i * max(1, n // 3) for n in E.variance_shape)
+        nn = cutoff_setting(shape)
         mm = m + i * max(4, m // 3)
         try:
             x, detail = run(nn, mm, kwargs, "spectral")
@@ -167,6 +172,9 @@ def refine_contract(pricer, c, S, v, atol=1e-3, rtol=1e-3, levels=3, controls=No
                 getattr(d, "sampled_upper_violation", 0.0),
                 getattr(d, "validation_obstacle_violation", 0.0),
                 getattr(d, "validation_upper_violation", 0.0),
+                getattr(d, "holdout_violation", 0.0),
+                getattr(d, "max_sample_violation", 0.0),
+                getattr(d, "candidate_violation", 0.0),
             )
             > tol
         ):
@@ -182,10 +190,14 @@ def refine_contract(pricer, c, S, v, atol=1e-3, rtol=1e-3, levels=3, controls=No
     ok = passes >= 2 and detail_ok(detail, tol)
     worst = diff
     # Independent variance and log cutoffs: a joint increase can hide cancellation.
-    for axis, nn1, mm1 in [
-        ("variance_modes", nn + max(1, nn // 3), mm),
-        ("log_modes", nn, mm + max(4, mm // 3)),
-    ]:
+    n1, n2 = shape
+    hi1, hi2 = (n + max(1, n // 3) for n in shape)
+    variance_axes = (
+        [("variance_modes", hi1, mm)]
+        if n1 == n2
+        else [("variance_modes_1", (hi1, n2), mm), ("variance_modes_2", (n1, hi2), mm)]
+    )
+    for axis, nn1, mm1 in [*variance_axes, ("log_modes", nn, mm + max(4, mm // 3))]:
         try:
             y, d = run(nn1, mm1, kwargs, axis)
             err = abs(x - y)

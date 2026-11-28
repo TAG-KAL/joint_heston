@@ -86,6 +86,7 @@ class CellLaguerreFilter(PositiveReturnFilter):
         max_conditioned_repair=0.05,
         max_entries=8_000_000,
         measure="P",
+        cell_edges=None,
     ):
         if (
             len(counts) != 2
@@ -109,10 +110,17 @@ class CellLaguerreFilter(PositiveReturnFilter):
         self.raw = {}
         self.max_predictive_repair = max_predictive_repair
         self.max_conditioned_repair = max_conditioned_repair
-        self.cell_edges = tuple(
-            np.r_[0.0, gamma.ppf(np.arange(1, n) / n, b.k, scale=b.s), np.inf]
-            for n, b in zip(counts, engine.bases)
+        self.cell_edges = (
+            tuple(
+                np.r_[0.0, gamma.ppf(np.arange(1, n) / n, b.k, scale=b.s), np.inf]
+                for n, b in zip(counts, engine.bases)
+            )
+            if cell_edges is None
+            else tuple(np.array(g, float, copy=True) for g in cell_edges)
         )
+        if len(self.cell_edges) != 2 or any(len(g) < 3 for g in self.cell_edges):
+            raise ValueError("Two fixed physical cell partitions required")
+        self.fixed_cells = cell_edges is not None
         I = [gamma_cell_integrals(b, g) for b, g in zip(engine.bases, self.cell_edges)]
         self.I = np.kron(I[1], I[0])
         self.weights = self.I[0]

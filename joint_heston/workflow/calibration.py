@@ -5,6 +5,7 @@ fallbacks for measurement/event/other contract derivatives.
 """
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import numpy as np
 from scipy.linalg import solve_triangular
@@ -16,6 +17,7 @@ from ..observations import DirectReturnFilter, ParticleFilter
 from ..observations.smoothing import quote_operator
 from ..pricing.unified import PricingEngine
 from ..spectral import stationary
+from ..spectral.laguerre import cutoff_setting, variance_cutoffs
 
 
 @dataclass(frozen=True)
@@ -90,7 +92,8 @@ class JointCalibration:
     ):
         self.model = model
         self.data = data
-        self.n = n
+        shape = variance_cutoffs(n)
+        self.n = cutoff_setting(shape)
         self.pricing_settings = pricing_settings or {
             "log_modes": 16,
             "log_scale": 8.0,
@@ -121,10 +124,11 @@ class JointCalibration:
                 "positive_grid",
                 "guarded_grid",
                 "cell_laguerre",
+                "marginal_cells",
                 "particle",
             )
             or return_weight < 0
-            or n < 3
+            or min(shape) < 3
         ):
             raise ValueError("Invalid calibration controls")
         q = data.quotes
@@ -205,9 +209,11 @@ class JointCalibration:
                 "positive_grid",
                 "guarded_grid",
                 "cell_laguerre",
+                "marginal_cells",
             ):
                 from ..observations.cell_laguerre import CellLaguerreFilter
                 from ..observations.guarded_grid import GuardedGridFilter
+                from ..observations.marginal_cells import MarginalCellLaguerreFilter
                 from ..observations.positive import PositiveReturnFilter
                 from ..observations.positive_grid import PositiveGridFilter
 
@@ -216,6 +222,7 @@ class JointCalibration:
                     "positive_grid": PositiveGridFilter,
                     "guarded_grid": GuardedGridFilter,
                     "cell_laguerre": CellLaguerreFilter,
+                    "marginal_cells": MarginalCellLaguerreFilter,
                 }[self.filter_method]
                 settings = self.filter_settings.copy()
                 if self.filter_method == "guarded_grid":
@@ -237,7 +244,7 @@ class JointCalibration:
                     d["maximum_variance_grid_exit_mass"] = max(
                         x.maximum_variance_grid_exit_mass for x in H.diagnostics
                     )
-                if self.filter_method == "cell_laguerre":
+                if self.filter_method in ("cell_laguerre", "marginal_cells"):
                     d["maximum_predictive_cell_repair"] = max(
                         x.predictive_repair_l1 for x in H.diagnostics
                     )
@@ -399,6 +406,35 @@ class JointCalibration:
 
         return calibration_curvature(self, P, free, method, step)
 
+    def hessian_vector(self, direction, P=None, free=None):
+        """Apply the observed finite objective Hessian in free chart coordinate order."""
+        from .joint_curvature import hessian_vector_operator
+
+        return hessian_vector_operator(self, self.model if P is None else P, free)(
+            direction
+        )
+
+    def contour_adjoint_gradient(self, P=None, free=None):
+        """Finite scalar objective gradient in the selected chart coordinates."""
+        from .joint_curvature import contour_adjoint_curvature
+
+        return contour_adjoint_curvature(
+            self,
+            self.model if P is None else P,
+            tuple(self.chart.names if free is None else free),
+        )
+
+    def contour_adjoint_hessian_vector(self, direction, P=None, free=None):
+        """Apply the directional adjoint of the finite calibration objective."""
+        from .joint_curvature import contour_adjoint_curvature
+
+        return contour_adjoint_curvature(
+            self,
+            self.model if P is None else P,
+            tuple(self.chart.names if free is None else free),
+            direction=direction,
+        )
+
     def verify(self, P=None, configurations=None, policy=None):
         from .verification import ValidationPolicy, verify_calibration
 
@@ -421,11 +457,20 @@ class JointCalibration:
         gradient="hybrid",
         optimizer="auto",
     ):
-        if optimizer not in ("auto", "trust"):
+        if optimizer not in ("auto", "trust", "trust-hvp"):
             raise ValueError("Unknown optimizer")
-        if optimizer == "trust" and gradient != "analytic":
+        if optimizer in ("trust", "trust-hvp") and gradient not in (
+            "analytic",
+            "contour-adjoint",
+        ):
             raise ValueError("Trust-region solver requires matching analytic curvature")
-        if gradient not in ("hybrid", "difference", "adjoint", "analytic"):
+        if gradient not in (
+            "hybrid",
+            "difference",
+            "adjoint",
+            "analytic",
+            "contour-adjoint",
+        ):
             raise ValueError("Unknown gradient method")
         names = tuple(self.chart.names if free is None else free)
         idx = [self.chart.names.index(k) for k in names]
@@ -448,11 +493,13 @@ class JointCalibration:
                 cache[key] = self.evaluate(decode(y))
             return cache[key]
 
-        def jac(y):
-            if gradient == "analytic":
+        def compute_jacobian(y):
+            if gradient in ("analytic", "contour-adjoint"):
                 xx = x0.copy()
                 xx[idx] = y
-                return self.analytic_jacobian(decode(y), xx, names)
+                from .joint_curvature import analytic_joint_jacobian
+
+                return analytic_joint_jacobian(self, decode(y), xx, names, base=ev(y))
             if gradient in ("hybrid", "adjoint") and self.filter_method != "particle":
                 xx = x0.copy()
                 xx[idx] = y
@@ -472,10 +519,37 @@ class JointCalibration:
                 g.append((a.loss - b.loss) / (2 * h))
             return np.column_stack(out), np.column_stack(scores), np.array(g)
 
+        jac_cache = {}
+
+        def jac(y):
+            key = tuple(y)
+            if key not in jac_cache:
+                jac_cache.clear()
+                jac_cache[key] = compute_jacobian(y)
+            return jac_cache[key]
+
         y = x0[idx]
         ev(y)  # fail immediately if starting model is not evaluable
         if gradient == "analytic":
             jac(y)  # validate supported smooth objective before optimizer
+        if gradient == "contour-adjoint":
+            from .contour_adjoint import contour_adjoint_operator
+
+            @lru_cache(maxsize=1)
+            def adjoint_at(point):
+                return contour_adjoint_operator(
+                    self, decode(point), names, ev(point).loss
+                )
+
+            @lru_cache(maxsize=1)
+            def scalar_gradient(point):
+                value = adjoint_at(point)()
+                return value, self.last_contour_adjoint.copy()
+
+            def adj(point):
+                return scalar_gradient(tuple(point))[0]
+
+            adj(y)
         if gradient == "adjoint":
             from ..contracts import Option
 
@@ -527,22 +601,39 @@ class JointCalibration:
             ):
                 return 1e20
 
-        if optimizer == "trust":
+        if optimizer in ("trust", "trust-hvp"):
             from scipy.optimize import Bounds
 
             box = None if bounds is None else Bounds(*np.asarray(bounds, float).T)
+            from .joint_curvature import hessian_vector_operator
+
+            @lru_cache(maxsize=1)
+            def hessian_at(point):
+                if gradient == "contour-adjoint":
+                    return adjoint_at(point)
+                return hessian_vector_operator(
+                    self, decode(point), names, ev(point).loss
+                )
+
+            curvature = (
+                {"hessp": lambda x, v: hessian_at(tuple(x))(v)}
+                if optimizer == "trust-hvp"
+                else {
+                    "hess": lambda x: (
+                        self.curvature(decode(x), names, method="analytic").matrix
+                    )
+                }
+            )
             opt = minimize(
                 loss,
                 y,
                 method="trust-constr",
                 bounds=box,
-                jac=lambda y: jac(y)[2],
-                hess=lambda y: (
-                    self.curvature(decode(y), names, method="analytic").matrix
-                ),
+                jac=adj if gradient == "contour-adjoint" else lambda y: jac(y)[2],
+                **curvature,
                 options={"maxiter": maxiter, "gtol": 1e-7},
             )
-        elif gradient == "adjoint":
+        elif gradient in ("adjoint", "contour-adjoint"):
             opt = minimize(
                 loss,
                 y,
@@ -648,6 +739,11 @@ class JointCalibration:
             d["gradient_method"] = (
                 "Shared real-space pricing adjoint with quadrature refinement and matched tangent fallback."
             )
+        if gradient == "contour-adjoint":
+            d["gradient_method"] = (
+                "Shared contour adjoint with matched finite directional fallback."
+            )
+            grad, d["contour_adjoint"] = scalar_gradient(tuple(opt.x))
         return CalibrationResult(
             P,
             names,

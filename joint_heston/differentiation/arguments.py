@@ -84,6 +84,5 @@ def derivative_operator(engine, A, name, order=1):
         (c.ell12, a.R, b.P),
         (c.ell21, a.P, b.R),
     ]
-    if c.density_weight != 0 and P.premium != 0:
-        terms.extend((c.density_weight * q, A, B) for q, A, B in engine.density)
-    return Tensor((a.n, b.n), terms)
+    weight = c.density_weight
+    return Tensor((a.n, b.n), terms, weight, *engine.density_projection(weight))

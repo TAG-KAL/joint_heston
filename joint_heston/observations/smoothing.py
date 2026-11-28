@@ -27,12 +27,11 @@ def quote_operator(engine, log_likelihood, nodes=None):
     """Project a nonnegative measurement likelihood; return operator and log scale.
     Subtract maximum log-likelihood before exponentiation to avoid underflow.
     """
-    n = engine.n
     values = []
     weights = []
     grids = []
     for b in engine.bases:
-        x, w = roots_genlaguerre(nodes or max(2 * n, 12), b.k - 1)
+        x, w = roots_genlaguerre(nodes or max(2 * b.n, 12), b.k - 1)
         v = b.s * x
         values.append(b.values(v))
         weights.append(w * np.exp(-gammaln(b.k)))
@@ -49,21 +48,20 @@ def quote_operator(engine, log_likelihood, nodes=None):
     L1, L2 = values
     W = np.outer(*weights) * f
     A = np.einsum("ia,ka,jb,lb,ab->ijkl", L1, L1, L2, L2, W, optimize=True).reshape(
-        n * n, n * n, order="F"
+        engine.variance_size, engine.variance_size, order="F"
     )
     return A, shift
 
 
 def _moments(engine, p):
-    n = engine.n
     a, b = engine.bases
     out = []
     cov = []
     for q in p:
-        X = q.reshape(n, n, order="F")
+        X = q.reshape(engine.variance_shape, order="F")
         e = np.array([a.s * (a.J[:, 0] @ X[:, 0]), b.s * (X[0, :] @ b.J[:, 0])])
         # Exact degree-two projection; requires n>=3, or n=2 cannot represent squares.
-        if n >= 3:
+        if min(engine.variance_shape) >= 3:
             v11 = a.s**2 * ((a.J @ a.J)[:, 0] @ X[:, 0])
             v22 = b.s**2 * (X[0, :] @ (b.J @ b.J)[:, 0])
             v12 = a.s * b.s * (a.J[:, 0] @ X @ b.J[:, 0])
@@ -75,20 +73,23 @@ def _moments(engine, p):
     return np.array(out), np.array(cov)
 
 
-def _multiply_coeff(engine, p, b):
+def _triple_products(engine):
     """Moments of posterior times backward likelihood, via exact polynomial triple products."""
-    n = engine.n
     T = []
     for base in engine.bases:
-        x, w = roots_genlaguerre(max(n, (3 * n - 1) // 2), base.k - 1)
+        x, w = roots_genlaguerre(max(base.n, (3 * base.n - 1) // 2), base.k - 1)
         L = base.values(base.s * x)
         T.append(
             np.einsum(
                 "ia,ja,ka,a->ijk", L, L, L, w * np.exp(-gammaln(base.k)), optimize=True
             )
         )
-    x = p.reshape(n, n, order="F")
-    y = b.reshape(n, n, order="F")
+    return T
+
+
+def _multiply_coeff(shape, T, p, b):
+    x = p.reshape(shape, order="F")
+    y = b.reshape(shape, order="F")
     return np.einsum("ikm,jln,kl,mn->ij", T[0], T[1], x, y, optimize=True).ravel(
         order="F"
     )
@@ -104,7 +105,7 @@ def filter_and_smooth(filter, returns, durations, p0, quote_updates=None):
     p = np.asarray(p0, float).ravel(order="F").copy()
     n = filter.n
     if (
-        filter.engine.n < 3
+        min(filter.engine.variance_shape) < 3
         or r.ndim != 1
         or not len(r)
         or p.shape != (n,)
@@ -115,32 +116,42 @@ def filter_and_smooth(filter, returns, durations, p0, quote_updates=None):
             "Smoothing requires >=3 modes, nonempty returns and normalized initial moments"
         )
     hist = [p.copy()]
-    ops = []
+    observation = filter._observation_plan(r, dt)
     scales = []
     evid = []
     for i, (x, t) in enumerate(zip(r, dt)):
-        A = filter.observation(x, t)
+        A = observation(i)
+        B = None
         shift = 0.0
         if quote_updates and i in quote_updates:
             q = quote_updates[i]
             B, shift = q if isinstance(q, tuple) else (q, 0.0)
-            A = A @ B
-        y = A.T @ p
+        y = filter.observation_action(x, t, p) if A is None else A.T @ p
+        if B is not None:
+            y = B.T @ y
         z = float(y[0])
         if not np.isfinite(z) or z <= 0:
             raise ValueError(f"Nonpositive joint spectral evidence at observation {i}")
         p = y / z
         hist.append(p.copy())
-        ops.append(A)
         scales.append(z)
         evid.append(np.log(z) + shift)
     beta = np.zeros(n)
     beta[0] = 1.0
     smooth = [None] * len(hist)
     smooth[-1] = hist[-1].copy()
-    for i in range(len(ops) - 1, -1, -1):
-        beta = ops[i] @ beta / scales[i]
-        q = _multiply_coeff(filter.engine, hist[i], beta)
+    triples = _triple_products(filter.engine)
+    for i in range(len(r) - 1, -1, -1):
+        A = observation(i)
+        if quote_updates and i in quote_updates:
+            q = quote_updates[i]
+            beta = (q[0] if isinstance(q, tuple) else q) @ beta
+        beta = (
+            filter.observation_action(r[i], dt[i], beta, False)
+            if A is None
+            else A @ beta
+        ) / scales[i]
+        q = _multiply_coeff(filter.engine.variance_shape, triples, hist[i], beta)
         z = q[0]
         if not np.isfinite(z) or z <= 0:
             raise ValueError("Invalid smoothed evidence")

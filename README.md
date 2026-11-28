@@ -1,15 +1,72 @@
-# Joint P/Q Correlated Double Heston — v0.7
+# Joint P/Q Correlated Double Heston — v0.10
 
-This release focuses on numerical and contract mechanics while you work on market calibration. The extended canonical parameterization is unchanged. Direct Laguerre remains the main solver. See [implementation status](docs/IMPLEMENTATION_STATUS.md) and [measured validation](docs/VALIDATION_V07.md) for accuracy limitations.
+Volume C.14 adds NumPy implementations of the Möbius and Laguerre recurrences, differentiated variance factors, a flexible matrix-free Woodbury solve, and scalar calibration adjoints. The trust-region optimizer can use an analytical Hessian-vector product in the selected chart coordinates. [C.14 numerical methods and usage](docs/derivations/c14_stable_recurrences.md).
+
+Volume C.13 adds recurrence-based variance multiplication and sensitivities, structured two-factor variance resolvents, matrix-free Woodbury propagation, a guarded Gaussian recurrence and analytical Hessian-vector calibration. [C.13 formulas, APIs and reproduction commands](docs/derivations/c13_canonical_variance_resolvents.md).
+
+Volume C.12 adds structured real-space propagation, Gaussian jump integration with analytical derivatives, and posterior-directed filtering. The direct solver accepts either a common variance cutoff or a pair, such as `Engine(params, n=(3, 7))`. Existing scalar configurations preserve their pricing conventions. [Algebra, solver controls and observation strategies](docs/derivations/c12_algebraic_laguerre_and_observations.md).
+
+The v0.9 optimizations run automatically. They group Kronecker terms, eliminate inactive derivative blocks, cache the finite density projection and share option-surface propagation across strikes. The v0.10 contour, integrated jump and directed observation methods are opt-in. [Numerical methods](docs/NUMERICAL_METHODS.md) · [Implementation coverage](docs/IMPLEMENTATION_STATUS.md).
+
+To check the matrix-free propagation and simulated calibration changes from the source directory:
+
+```sh
+python -m pip install -e ".[test]"
+python -m pytest -q tests/test_matrix_free_woodbury.py tests/test_matrix_free_propagation.py tests/test_c13_option_hvp.py tests/test_c13_simulated_market.py
+```
+
+To fit all 19 structural coordinates using simulated returns and option quotes with hidden variance states:
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_c13_calibration --panel latent --backend taylor
+```
+
+Reproduction commands for individual performance experiments are in the [C.12](docs/derivations/c12_algebraic_laguerre_and_observations.md) and [C.13](docs/derivations/c13_canonical_variance_resolvents.md) numerical notes.
+
+## New v0.8 interfaces
+
+```python
+from joint_heston import *
+
+p = benchmark()
+v = (0.028, 0.018)
+pr = PricingEngine(
+    Engine(p, 8), log_modes=24, log_scale=8, quad_nodes=96, jump_nodes=32
+)
+rule = BasisFundingRule(0.025, (0.001, 0.03, -0.02, 0.01), 0.2)
+# Deliberately relaxed repair budget for illustration, not acceptance.
+c = FeedbackPerpetual(rule, counts=(3, 3), repair_tolerance=0.1, tolerance=1e-10)
+solution = pr.feedback_solution(c)
+print(certify_funding(solution))
+print(pr.structural_second(c, 100, v, [0, 1] + [0] * 17))
+print(
+    refine_funding(
+        p,
+        rule,
+        [v],
+        [dict(n=n, counts=(3, 3), repair_tolerance=0.1) for n in (6, 8, 10)],
+    ).status
+)
+```
+
+- `certify_funding` checks invariant-box contraction, not just two terminal anchors. `funding_rule_second` accepts directions in the four intercepts and slope; `structural_second` differentiates the finite solved mark in canonical natural coordinates.
+- `solve_lifted_american` or `american_method="lifted"` adds the exact intrinsic payoff and solves only for the premium. It has explicit dimension, iteration and exchange limits. `positive_american(..., exit_payoff=True)` gives a tighter discrete missing-mass bracket. Neither supplies a continuum certificate.
+- `CellFilterJet` and `FixedGridJet` differentiate the actual supported normalized finite likelihoods. `JointCalibration(..., filter_method="cell_laguerre")` supports moving quantile cells; `filter_method="guarded_grid"` or `"positive_grid"` requires supplied fixed `variance_nodes` for analytic curvature. Check repair and probability-loss diagnostics before using a likelihood. Derivatives are local within a stable active set.
+- `MarginalCellLaguerreFilter` (`filter_method="marginal_cells"`) adds CIR-marginal constraints to the positive cell reconstruction. It is opt-in, not a substitute for a converged Laguerre filter. IPF derivatives are not available.
+- `structural_second` now includes discrete barriers without exercise, discrete/continuous lookback and discrete variance contracts. It preserves the selected finite valuation.
+- `optimize_cross_margin` evaluates actual nonlinear shared-wallet ledgers on integer lot lattices; budgeted search is explicitly not a global optimum certificate.
+
+Run `python -m examples.hardening_v08` to reproduce the finite certificate and rejection cases. Prior v0.7 examples and documentation below remain applicable.
 
 ## Install and run
 
 ```bash
 python -m pip install -e ".[test]"
 python -m pytest -q
-python -m examples.hardening_v07
-python -m examples.benchmark_paths_v07
-python -m examples.benchmark_tensor_v07
+python -m examples.hardening_v08
+python -m examples.hardening
+python -m examples.benchmark_paths
+python -m examples.benchmark_tensor
 ```
 
 ## Migration and compatibility
@@ -59,9 +116,9 @@ Additional APIs: `solve_implicit_obstacle`, `positive_american`, `CellLaguerreFi
 
 # Joint P/Q Correlated Double Heston — v0.6 research library
 
-This release hardens v0.5. It preserves the canonical 19-parameter model and the direct Laguerre architecture. It does not claim a completed production library. See [implementation status](docs/IMPLEMENTATION_STATUS.md) and [measured validation](docs/VALIDATION_V06.md).
+This release hardens v0.5. It preserves the canonical 19-parameter model and the direct Laguerre architecture. It does not claim a completed production library. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
-Install with `python -m pip install -e ".[test]"`, run `python -m pytest -q`, and run `python -m examples.hardening_workflows`. For repeatable timing use one BLAS thread. Tests were completed in separate batches; see validation report.
+Install with `python -m pip install -e ".[test]"`, run `python -m pytest -q`, and run `python -m examples.hardening_workflows`. For repeatable timing use one BLAS thread.
 
 ## New workflows
 
@@ -110,7 +167,7 @@ New APIs: `GuardedGridFilter`, `Wallet`, `MarginLeg`, `settle_cross_margin`, `cr
 
 This release extends v0.4, retaining its public imports and the extended 19-parameter / restricted 18-parameter canonical model. Direct real-space Laguerre remains the primary computational method. Fourier routines are legacy verification alternatives, not required by the new workflows.
 
-**This is not a completed production engine.** The finite numerical methods are executable and tested; continuum convergence, positivity of the original Galerkin kernel, real-market recovery and general joint analytic likelihood Hessians remain unresolved. See `docs/IMPLEMENTATION_STATUS.md` and `docs/VALIDATION_V05.md` for specific limits.
+**This is not a completed production engine.** The finite numerical methods are executable and tested; continuum convergence, positivity of the original Galerkin kernel, real-market recovery and general joint analytic likelihood Hessians remain unresolved. See `docs/IMPLEMENTATION_STATUS.md` for specific limits.
 
 ## Install and reproduce
 
@@ -120,7 +177,7 @@ python -m pytest -q
 python -m examples.remaining_workflows
 ```
 
-For repeatable timings set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` in the shell. The examples use the illustrative `benchmark()` parameters, not market data. Earlier output files are historical; new output is in `example_output_v05.txt` and `test_output_v05_*.txt`.
+For repeatable timings set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` in the shell. The examples use the illustrative `benchmark()` parameters, not market data.
 
 ## New integrated APIs
 
@@ -575,4 +632,4 @@ joint_heston/
   instruments.py, filtering.py, calibration.py, structural.py  compatibility APIs
 ```
 
-The `docs/derivations/` and `docs/original/` directories retain the user's mathematical research. Prior release docs and logs are labelled under `docs/history/`. The current example and test outputs refer to this release. The coverage matrix is deliberately not a percent-complete estimate.
+The [derivations](docs/derivations/) and [original manuscripts](docs/original/) document the model mathematics.

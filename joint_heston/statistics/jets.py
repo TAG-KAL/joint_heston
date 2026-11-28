@@ -8,9 +8,10 @@ from itertools import product
 from math import factorial, prod
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, expm_multiply
+from scipy.sparse.linalg import expm_multiply
 
 from ..analytical.mobius import scalar_solution
+from ..numerics.taylor import taylor_action
 from ..spectral import Tensor
 
 NAMES = ("z", "p1", "p2", "omega", "gamma1", "gamma2", "gamma_cross", "xi")
@@ -94,37 +95,14 @@ class TransformJet:
 
 
 def _jet_action(ops, ring, initial, tau):
-    n = int(np.prod(ops[0].shape))
-    count = ring.n
-    sh = ops[0].shape
-    nonzero = [[(i, j) for i, j in pairs if ops[i].terms] for pairs in ring.pairs]
-
-    def mv(x):
-        x = np.asarray(x).reshape(count, n)
-        return np.concatenate(
-            [
-                sum(
-                    (ops[i].action(x[j].reshape(sh, order="F")) for i, j in ps),
-                    np.zeros(sh, complex),
-                ).ravel(order="F")
-                for ps in nonzero
-            ]
-        )
-
-    def rmv(x):
-        x = np.asarray(x).reshape(count, n)
-        Y = [np.zeros(sh, complex) for _ in range(count)]
-        for k, ps in enumerate(nonzero):
-            for i, j in ps:
-                Y[j] += ops[i].adjoint(x[k].reshape(sh, order="F"))
-        return np.concatenate([y.ravel(order="F") for y in Y])
-
-    G = LinearOperator(
-        (n * count, n * count), matvec=mv, rmatvec=rmv, dtype=np.complex128
+    return taylor_action(
+        ring.pairs,
+        np.asarray(initial, complex),
+        tau,
+        [bool(op.terms) for op in ops],
+        lambda i, dense: ops[i].dense() if dense else ops[i].linear(),
+        ops[0].trace,
     )
-    return expm_multiply(
-        tau * G, initial.reshape(-1), traceA=tau * count * ops[0].trace
-    ).reshape(count, n)
 
 
 def _scalar_jet(r, alpha, b, c, p, tau):
@@ -247,10 +225,11 @@ def mixed_jet(
             (P.c21 * sig[0] * z[k], a.P, d.R),
             (P.b * sig.prod() if k == 0 else 0, a.P, d.P),
         ]
-        if ww[k] != 0 and P.premium != 0:
-            extras.extend((ww[k] / 2 * q, B, C) for q, B, C in E.density)
+        weight = ww[k] / 2
         ref.append(Tensor((a.n, d.n), base))
-        full.append(Tensor((a.n, d.n), base + extras))
+        full.append(
+            Tensor((a.n, d.n), base + extras, weight, *E.density_projection(weight))
+        )
         if any(n and name not in ("p1", "p2") for name, n in zip(names, idx)):
             X = np.zeros((a.n, d.n), complex)
         else:

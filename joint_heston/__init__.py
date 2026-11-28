@@ -56,7 +56,13 @@ from .core import (
 )
 from .differentiation import argument_tangents, log_cumulants
 from .differentiation.direct_second import direct_second
+from .differentiation.discrete_variance import discrete_variance_second
+from .differentiation.funding_jets import (
+    feedback_structural_second,
+    funding_transition_jet,
+)
 from .differentiation.killed import continuous_barrier_second
+from .differentiation.linear_events import linear_event_second
 from .differentiation.path_jets import asian_second
 from .differentiation.pricing_adjoint import PricingAdjoint, european_adjoint
 from .differentiation.realspace import direct_sensitivity
@@ -81,16 +87,29 @@ from .numerics.stability import (
     radial_fourier_bound,
 )
 from .observations import DirectReturnFilter, ParticleFilter
+from .observations.cell_jets import (
+    CellFilterJet,
+    CellLikelihoodJet,
+    FixedCellJet,
+    gamma_cell_jet,
+    quantile_gamma_cell_jet,
+)
 from .observations.cell_laguerre import (
     CellDiagnostics,
     CellLaguerreFilter,
     gamma_cell_integrals,
 )
+from .observations.grid_jets import FixedGridJet
 from .observations.guarded_grid import (
     ExitDiagnostics,
     FilterAccuracyError,
     GuardedGridFilter,
     variance_grid,
+)
+from .observations.marginal_cells import (
+    MarginalCellLaguerreFilter,
+    MarginalDiagnostics,
+    cir_cell_transition,
 )
 from .observations.positive import (
     KernelDiagnostics,
@@ -103,6 +122,16 @@ from .observations.smoothing import SpectralHistory, quote_operator
 from .pricing import OptionPricer, expected_funding, price_path, simulate_paths
 from .pricing.american import AmericanResult, refine_american, solve_american
 from .pricing.continuous import ContinuousBarrierPricer
+
+# v0.8 matched cell likelihood, finite funding certificates and payoff-lifted VI
+from .pricing.funding_certificate import (
+    FundingCertificate,
+    FundingRefinement,
+    FundingSensitivity,
+    certify_funding,
+    funding_rule_second,
+    refine_funding,
+)
 from .pricing.greeks import local_greeks
 from .pricing.homogeneous_asian import homogeneous_asian, homogeneous_continuous_asian
 
@@ -112,6 +141,11 @@ from .pricing.implicit_obstacle import (
     ComplementarityResult,
     ImplicitVI,
     solve_implicit_obstacle,
+)
+from .pricing.lifted_obstacle import (
+    LiftedAmericanResult,
+    payoff_lift_source,
+    solve_lifted_american,
 )
 
 # v0.6: shared obstacle, analytical joint likelihood and acceptance APIs
@@ -135,6 +169,7 @@ from .risk.cross_margin import (
     scenario_marks_rates,
     select_cross_margin,
 )
+from .risk.lot_optimizer import LotOptimization, optimize_cross_margin
 from .risk.margin import MarginScenarios, margin_scenarios
 from .risk.scenarios import GainScenarios, Holding, Portfolio, PortfolioSolution
 from .spectral import stationary
@@ -178,7 +213,9 @@ __all__ = [
     "CandidateResult",
     "CashFlow",
     "CellDiagnostics",
+    "CellFilterJet",
     "CellLaguerreFilter",
+    "CellLikelihoodJet",
     "CertifiedTucker",
     "Chooser",
     "ComplementarityError",
@@ -208,9 +245,14 @@ __all__ = [
     "FeedbackPerpetual",
     "FilterAccuracyError",
     "FilterRefinement",
+    "FixedCellJet",
+    "FixedGridJet",
     "Forward",
     "ForwardStart",
+    "FundingCertificate",
+    "FundingRefinement",
     "FundingSchedule",
+    "FundingSensitivity",
     "FundingTransition",
     "Futures",
     "GainScenarios",
@@ -224,14 +266,18 @@ __all__ = [
     "JointObjective",
     "KernelDiagnostics",
     "Leg",
+    "LiftedAmericanResult",
     "LinearPerpetual",
     "LogLaguerre",
     "Lookback",
+    "LotOptimization",
     "MarginLedger",
     "MarginLeg",
     "MarginScenarios",
     "MarginTerms",
     "MarginTier",
+    "MarginalCellLaguerreFilter",
+    "MarginalDiagnostics",
     "MarketData",
     "MomentFeature",
     "NettingGroup",
@@ -276,7 +322,9 @@ __all__ = [
     "benchmark",
     "calibration_curvature",
     "certify",
+    "certify_funding",
     "checked_price",
+    "cir_cell_transition",
     "coefficients",
     "continuous_barrier_second",
     "cross_margin_risk",
@@ -284,19 +332,24 @@ __all__ = [
     "density_entropies",
     "direct_second",
     "direct_sensitivity",
+    "discrete_variance_second",
     "drift",
     "energy_bound",
     "european",
     "european_adjoint",
     "expected_funding",
+    "feedback_structural_second",
     "fit_gmm",
     "fit_joint",
     "fit_model_and_basis",
     "fit_verified",
     "forward",
+    "funding_rule_second",
     "funding_transition",
+    "funding_transition_jet",
     "funding_update",
     "gamma_cell_integrals",
+    "gamma_cell_jet",
     "hac_covariance",
     "homogeneous_asian",
     "homogeneous_continuous_asian",
@@ -304,21 +357,26 @@ __all__ = [
     "information",
     "inverse_potential_limit",
     "jump_log_ratio",
+    "linear_event_second",
     "load_market_data",
     "local_greeks",
     "log_cumulants",
     "log_density_increment",
     "margin_scenarios",
     "mixed_jet",
+    "optimize_cross_margin",
     "payoff_bounds",
+    "payoff_lift_source",
     "perp_price",
     "positive_american",
     "price_path",
+    "quantile_gamma_cell_jet",
     "quote_operator",
     "radial_fourier_bound",
     "refine_american",
     "refine_contract",
     "refine_filter",
+    "refine_funding",
     "refine_surface",
     "risk_premiums",
     "scenario_marks_rates",
@@ -331,6 +389,7 @@ __all__ = [
     "solve_american",
     "solve_funding_rule",
     "solve_implicit_obstacle",
+    "solve_lifted_american",
     "solve_obstacle",
     "state_covariance",
     "stationary",

@@ -6,21 +6,29 @@ Finite Galerkin approximation; refinements are diagnostics, not error certificat
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
-from scipy.linalg import null_space
 from scipy.sparse.linalg import LinearOperator, expm_multiply
 from scipy.special import (
     eval_laguerre,
     log_ndtr,
     ndtr,
-    roots_hermitenorm,
     roots_laguerre,
     roots_legendre,
 )
 
 from .admissibility import boundary
-from .model import Arguments, state
+from .model import state
+from .spectral.log_algebra import (
+    ContinuousLaguerre,
+    LaguerreTranslation,
+    gaussian_hermite_rule,
+    gaussian_mark_powers,
+    gaussian_sequences,
+    laguerre_functions,
+    shared_basis_property,
+)
 
 
 def intrinsic(x):
@@ -28,29 +36,29 @@ def intrinsic(x):
 
 
 @dataclass
-class LogLaguerre:
+class LogLaguerre(ContinuousLaguerre):
     n: int
     scale: float = 8.0
+    jump_method: str = "hermite"
 
     def __post_init__(self):
         if self.n < 2 or not np.isfinite(self.scale) or self.scale <= 0:
             raise ValueError("Invalid log basis")
-        n = self.n
-        s = self.scale
-        # Positive half first, negative half second. Continuous H1 trial functions.
-        self.T = null_space(np.r_[np.ones(n), -np.ones(n)][None, :])
-        D = -s * (np.triu(np.ones((n, n)), 1) + 0.5 * np.eye(n))
-        self.raw_D = np.block([[D, np.zeros_like(D)], [np.zeros_like(D), -D]])
-        self.D1 = self.T.T @ self.raw_D @ self.T
-        self.D2 = -(self.raw_D @ self.T).T @ (self.raw_D @ self.T)
-        self.dim = 2 * n - 1
-        self.delta = (
-            self.T.T @ np.r_[np.full(n, np.sqrt(s) / 2), np.full(n, np.sqrt(s) / 2)]
-        )
+        if self.jump_method not in ("hermite", "real", "fft", "banded"):
+            raise ValueError("Unknown Gaussian jump method")
+        self.dim = 2 * self.n - 1
+        self._jump_moments = {}
+
+    @shared_basis_property
+    def delta(self):
+        return self.restrict(np.full(2 * self.n, np.sqrt(self.scale) / 2))
+
+    @shared_basis_property
+    def put_d1(self):
+        n, s = self.n, self.scale
         a = 1 + s / 2
-        self.put_d1 = (
-            self.T.T
-            @ np.r_[np.zeros(n), -np.sqrt(s) / a * ((a - s) / a) ** np.arange(n)]
+        return self.restrict(
+            np.r_[np.zeros(n), -np.sqrt(s) / a * ((a - s) / a) ** np.arange(n)]
         )
 
     def polys(self, t):
@@ -58,80 +66,166 @@ class LogLaguerre:
 
     def values(self, x):
         x = float(x)
-        f = (
-            np.sqrt(self.scale)
-            * np.exp(-self.scale * abs(x) / 2)
-            * self.polys([self.scale * abs(x)])[:, 0]
-        )
-        return self.T.T @ (
+        a = self.scale * abs(x)
+        if a > 1000:
+            f = np.sqrt(self.scale) * laguerre_functions(self.n, a)
+        else:
+            f = np.sqrt(self.scale) * np.exp(-a / 2) * self.polys([a])[:, 0]
+        return self.restrict(
             np.r_[f, np.zeros(self.n)] if x >= 0 else np.r_[np.zeros(self.n), f]
         )
 
+    def translation_operator(self, y):
+        c = laguerre_functions(2 * self.n, self.scale * abs(y))
+        zero = np.zeros_like(c)
+        return LaguerreTranslation(self, c if y >= 0 else zero, zero if y >= 0 else c)
+
     def raw_translate(self, y):
-        """Projected translation on the two discontinuous half-line spaces."""
-        n = self.n
-        s = self.scale
-        h = s * abs(y)
-        if h == 0:
-            return np.eye(2 * n)
-        if y < 0:
-            return self.raw_translate(-y).T
-        t, w = roots_laguerre(n)
-        L = self.polys(t)
-        Lh = self.polys(t + h)
-        fac = np.exp(-h / 2)
-        pp = fac * (L * w) @ Lh.T
-        nn = fac * (Lh * w) @ L.T
-        g, wg = roots_legendre(n)
-        u = h * (g + 1) / 2
-        wg = wg * h / 2
-        np_ = fac * (self.polys(u) * wg) @ self.polys(h - u).T
-        return np.block([[pp, np.zeros((n, n))], [np_, nn]])
+        return self.translation_operator(y).raw_matrix()
 
     def translate(self, y):
-        """Exact finite projection of f(x+y), up to polynomial quadrature roundoff."""
-        return self.T.T @ self.raw_translate(y) @ self.T
+        return self.translation_operator(y).matrix
+
+    def gaussian_operator(self, mu, sigma, nodes=48):
+        if sigma == 0:
+            return self.translation_operator(mu)
+        if self.jump_method != "hermite":
+            pos, neg = gaussian_sequences(
+                self.n, self.scale, mu, sigma, self.jump_method, derivatives=False
+            )
+            return LaguerreTranslation(self, pos[:, 0], neg[:, 0])
+        z, w = gaussian_hermite_rule(nodes)
+        y = mu + sigma * z
+        c = laguerre_functions(2 * self.n, self.scale * abs(y))
+        return LaguerreTranslation(
+            self, c[:, y >= 0] @ w[y >= 0], c[:, y < 0] @ w[y < 0]
+        )
 
     def translate_derivative(self, y):
         """Derivative of translated continuous trial functions; no boundary delta.
         Apply the derivative in the unprojected half-line basis before translation.
         """
-        return self.T.T @ self.raw_translate(y) @ self.raw_D @ self.T
+        return self.project_matrix(
+            self.raw_derivative(self.raw_translate(y).T, transpose=True).T
+        )
 
     def gaussian_jump_direction(self, mu, sigma, dmu, dsigma, nodes=48):
-        y, w = roots_hermitenorm(nodes)
-        out = np.zeros((self.dim, self.dim))
-        for g, wt in zip(y, w / np.sqrt(2 * np.pi)):
-            out += wt * (dmu + dsigma * g) * self.translate_derivative(mu + sigma * g)
-        return out
+        if dmu == 0 and dsigma == 0:
+            return np.zeros((self.dim, self.dim))
+        _, D, Dz, *_ = self.gaussian_moments(mu, sigma, nodes)
+        return dmu * D + dsigma * Dz
+
+    def _mark_matrices(self, pos, neg):
+        """Differentiate the projected translation under the Gaussian expectation.
+
+        The mark columns carry weights 1, Z and Z². Integration by parts on
+        continuous trial functions gives J''(y) = -(D T).T @ T_y @ (D T).
+        """
+        moments = np.empty((6, self.dim, self.dim))
+        for j in range(3):
+            raw = LaguerreTranslation(self, pos[:, j], neg[:, j]).raw_matrix()
+            if j == 0:
+                moments[0] = self.project_matrix(raw)
+            first = self.raw_derivative(raw.T, transpose=True).T
+            if j < 2:
+                moments[j + 1] = self.project_matrix(first)
+            moments[j + 3] = -self.project_matrix(
+                self.raw_derivative(first, transpose=True)
+            )
+        return moments
+
+    def gaussian_moments(self, mu, sigma, nodes):
+        key = (self.jump_method, float(mu), float(sigma), nodes)
+        if key not in self._jump_moments:
+            if self.jump_method == "hermite" or sigma == 0:
+                z, w = gaussian_hermite_rule(nodes)
+                y = mu + sigma * z
+                values = laguerre_functions(2 * self.n, self.scale * abs(y))
+                powers = w[:, None] * np.stack((np.ones_like(z), z, z * z), axis=1)
+                moments = self._mark_matrices(
+                    values[:, y >= 0] @ powers[y >= 0], values[:, y < 0] @ powers[y < 0]
+                )
+            elif 2 * self.n * self.scale * sigma < 1:
+                # Below the scale resolved by the basis, 1/sigma exceeds the
+                # Laguerre derivative scale. Project bounded mark moments before
+                # differentiating to avoid cancellation of O(sigma^-2) scores.
+                pos, neg = gaussian_sequences(
+                    self.n, self.scale, mu, sigma, self.jump_method, derivatives=False
+                )
+                p = gaussian_mark_powers(pos[:, 0], self.scale, mu, sigma)
+                m = gaussian_mark_powers(neg[:, 0], self.scale, -mu, sigma)
+                m[:, 1] *= -1
+                moments = self._mark_matrices(p, m)
+            else:
+                pos, neg = gaussian_sequences(
+                    self.n, self.scale, mu, sigma, self.jump_method
+                )
+                moments = np.empty((6, self.dim, self.dim))
+                for j, (p, m) in enumerate(zip(pos.T, neg.T)):
+                    moments[j] = LaguerreTranslation(self, p, m).matrix
+            moments.setflags(write=False)
+            if moments.nbytes > 32 * 1024**2:
+                return moments
+            limit = min(4, (32 * 1024**2) // moments.nbytes)
+            if len(self._jump_moments) >= limit:
+                self._jump_moments.pop(next(iter(self._jump_moments)))
+            self._jump_moments[key] = moments
+        return self._jump_moments[key]
 
     def gaussian_jump(self, mu, sigma, nodes=48):
-        y, w = roots_hermitenorm(nodes)
-        out = np.zeros((self.dim, self.dim))
-        for t, wt in zip(mu + sigma * y, w / np.sqrt(2 * np.pi)):
-            out += wt * self.translate(t)
-        return out
+        cached = self._jump_moments.get(
+            (self.jump_method, float(mu), float(sigma), nodes)
+        )
+        if cached is not None:
+            return cached[0].copy()
+        return self.gaussian_operator(mu, sigma, nodes).matrix
+
+    def split_quadrature(self, nodes, edges):
+        """Read-only split quadrature data on a finite log-price interval."""
+        edges = tuple(edges)
+
+        def build():
+            t, w = roots_legendre(nodes)
+            endpoints = np.asarray(edges)
+            mid = (endpoints[1:] + endpoints[:-1]) / 2
+            half = np.diff(endpoints) / 2
+            x = (mid[:, None] + half[:, None] * t).ravel()
+            weights = (half[:, None] * w).ravel()
+            a = self.scale * np.abs(x)
+            if np.any(a > 1000):
+                values = np.sqrt(self.scale) * laguerre_functions(self.n, a)
+            else:
+                values = np.sqrt(self.scale) * np.exp(-a / 2) * self.polys(a)
+            positive = x >= 0
+            table = self.restrict(np.vstack((values * positive, values * ~positive)))
+            return x, weights, table
+
+        return self._tables.get(("split", nodes, edges), build)
+
+    def _payoff_rule(self, nodes):
+        def build():
+            t, w = roots_laguerre(nodes)
+            return 2 * t / self.scale, self.polys(2 * t) * w
+
+        return self._tables.get(("half-line payoff", nodes), build)
 
     def project_function(self, func, nodes=100):
-        t, w = roots_laguerre(nodes)
-        x = 2 * t / self.scale
-        L = self.polys(2 * t)
-        c = np.r_[(L * w) @ func(x), (L * w) @ func(-x)] * 2 / np.sqrt(self.scale)
-        return self.T.T @ c
+        x, basis = self._payoff_rule(nodes)
+        x = x.copy()  # User payoff functions may modify their input.
+        c = np.r_[basis @ func(x), basis @ func(-x)] * 2 / np.sqrt(self.scale)
+        return self.restrict(c)
 
     def put_jump(self, mu, sigma, nodes=100):
         """Project E[g(x+Y)]-g(x) analytically in Y, quadrature in x."""
-        t, w = roots_laguerre(nodes)
-        x = 2 * t / self.scale
-        L = self.polys(2 * t)
+        x, basis = self._payoff_rule(nodes)
 
         def defect(z):
             a = (-z - mu) / sigma
             eg = ndtr(a) - np.exp(z + mu + sigma * sigma / 2 + log_ndtr(a - sigma))
             return eg - intrinsic(z)
 
-        c = np.r_[(L * w) @ defect(x), (L * w) @ defect(-x)] * 2 / np.sqrt(self.scale)
-        return self.T.T @ c
+        c = np.r_[basis @ defect(x), basis @ defect(-x)] * 2 / np.sqrt(self.scale)
+        return self.restrict(c)
 
 
 def gaussian_put(x, mu, sigma):
@@ -150,43 +244,141 @@ def gaussian_put_d1(x, mu, sigma):
 class Tensor3:
     """Real sum of three-factor Kronecker actions, F ordering."""
 
+    dense_limit = 384
+
     def __init__(self, shape, terms):
         self.shape = shape
-        self.terms = [
-            (q, tuple(np.asarray(a, float) for a in abc)) for q, abc in terms if q != 0
-        ]
+        self.terms = []
         self.size = int(np.prod(shape))
+        groups = {}
+        identities = [np.eye(n) for n in shape]
+        for q, factors in terms:
+            if q == 0:
+                continue
+            A, B, C = (np.asarray(a, float) for a in factors)
+            if not all(np.any(a) for a in (A, B, C)):
+                continue
+            self.terms.append((q, (A, B, C)))
+            # Equal-valued factors also occur as independent arrays in Taylor jets.
+            _, by_second = groups.setdefault(C.tobytes(), (C, {}))
+            _, first = by_second.setdefault(B.tobytes(), (B, []))
+            first.append((q, A))
+        self.groups = []
+        for C, by_second in groups.values():
+            variance = []
+            for B, first in by_second.values():
+                A = sum(q * a for q, a in first)
+                if np.any(A):
+                    # Pull scalar identities out of either variance contraction.
+                    scale = 1.0
+                    if np.array_equal(A, A[0, 0] * identities[0]):
+                        scale, A = A[0, 0], None
+                    if np.array_equal(B, identities[1]):
+                        B = None
+                    variance.append((scale, A, B))
+            if variance:
+                packed = None
+                # For a small variance plane combine the group into one BLAS
+                # multiply. Memory is bounded at 64 x 64 doubles per group.
+                if (
+                    self.size > self.dense_limit
+                    and shape[0] * shape[1] <= 64
+                    and len(variance) > 1
+                ):
+                    packed = sum(
+                        scale
+                        * np.kron(
+                            identities[1] if B is None else B,
+                            identities[0] if A is None else A,
+                        )
+                        for scale, A, B in variance
+                    )
+                self.groups.append(
+                    (None if np.array_equal(C, identities[2]) else C, variance, packed)
+                )
         self.trace = sum(
             q * np.prod([np.trace(a) for a in abc]) for q, abc in self.terms
         )
+        self._dense = None
+
+    def dense(self):
+        return sum(
+            (q * np.kron(c, np.kron(b, a)) for q, (a, b, c) in self.terms),
+            np.zeros((self.size, self.size)),
+        )
+
+    def operator(self):
+        if self.size > self.dense_limit:
+            return self.linear()
+        if self._dense is None:
+            self._dense = self.dense()
+            self._dense.setflags(write=False)
+        return self._dense
 
     def action(self, x, adjoint=False):
-        X = x.reshape(self.shape, order="F")
-        Y = np.zeros_like(X)
-        for q, abc in self.terms:
-            Z = X
-            for axis, A in enumerate(abc):
-                if adjoint:
-                    A = A.T
-                Z = np.moveaxis(np.tensordot(A, Z, axes=(1, axis)), 0, axis)
-            Y += q * Z
-        return Y.ravel(order="F")
+        return self.batch_action(np.asarray(x).reshape(self.size, 1), adjoint)[:, 0]
 
     def batch_action(self, x, adjoint=False):
-        """Vectorized multiple-RHS Kronecker contractions; F ordering per RHS.
-        Avoid Python loops over basis vectors in return kernels and norm estimates.
-        """
+        # Each RHS is column-major in (a,b,log). Keep variance adjacent for BLAS.
         x = np.asarray(x)
-        X = x.reshape(self.shape + (x.shape[1],), order="F")
+        if x.shape[1] == 0:
+            return np.empty((self.size, 0), dtype=np.result_type(x, float))
+        X = np.ascontiguousarray(x.T, dtype=np.result_type(x, float)).reshape(
+            (-1, *self.shape[::-1])
+        )
         Y = np.zeros_like(X)
-        for q, abc in self.terms:
-            Z = X
-            for axis, A in enumerate(abc):
-                Z = np.moveaxis(
-                    np.tensordot(A.T if adjoint else A, Z, axes=(1, axis)), 0, axis
-                )
-            Y += q * Z
-        return Y.reshape(self.size, x.shape[1], order="F")
+        for C, variance, packed in self.groups:
+            if packed is not None:
+                rows = X.reshape(-1, packed.shape[0])
+                partial = (rows @ (packed if adjoint else packed.T)).reshape(X.shape)
+            else:
+                partial = None
+                for scale, A, B in variance:
+                    Z = X if A is None else X @ (A if adjoint else A.T)
+                    if B is not None:
+                        Z = (B.T if adjoint else B) @ Z
+                    if scale != 1:
+                        Z = scale * Z
+                    if partial is None:
+                        partial = Z.copy() if Z is X and len(variance) > 1 else Z
+                    else:
+                        partial += Z
+            if C is None:
+                Y += partial
+            else:
+                flat = partial.reshape(len(X), self.shape[2], -1)
+                Y += ((C.T if adjoint else C) @ flat).reshape(Y.shape)
+        return Y.reshape(len(X), self.size).T
+
+    def affine_operator(self, source, dense=None):
+        """Append one constant coordinate to carry an inhomogeneous source."""
+        n = self.size
+        if dense is None:
+            dense = n <= self.dense_limit
+        if dense:
+            op = np.zeros((n + 1, n + 1))
+            op[:n, :n] = self.operator() if n <= self.dense_limit else self.dense()
+            op[:n, n] = source
+            return op
+
+        def action(x, adj=False):
+            X = np.asarray(x).reshape(n + 1, -1)
+            Y = np.zeros_like(X, dtype=np.result_type(X, float))
+            Y[:-1] = self.batch_action(X[:-1], adj)
+            if adj:
+                Y[-1] = source @ X[:-1]
+            else:
+                Y[:-1] += source[:, None] * X[-1]
+            return Y.reshape(x.shape)
+
+        return LinearOperator(
+            (n + 1, n + 1),
+            matvec=action,
+            matmat=action,
+            rmatvec=lambda x: action(x, True),
+            rmatmat=lambda x: action(x, True),
+            dtype=float,
+        )
 
     def linear(self):
         return LinearOperator(
@@ -203,7 +395,7 @@ class Tensor3:
 class DirectResult:
     value: float
     log_modes_per_half: int
-    variance_modes: int
+    variance_modes: int | tuple[int, int]
     jump_nodes: int
     note: str = (
         "Finite real-space Galerkin estimate; continuum and positivity not certified."
@@ -221,10 +413,12 @@ class DirectEuropean:
         jump_nodes=48,
         source_nodes=100,
         anchor_sigma=0.15,
+        jump_method="hermite",
+        propagation="taylor",
     ):
         self.engine = engine
         self.params = P = engine.params
-        self.log = log = LogLaguerre(log_modes, log_scale)
+        self.log = log = LogLaguerre(log_modes, log_scale, jump_method)
         self.jump_nodes = jump_nodes
         if not np.isfinite(anchor_sigma) or anchor_sigma < 0:
             raise ValueError("Invalid anchor smoothing")
@@ -235,41 +429,12 @@ class DirectEuropean:
             if anchor_sigma > 0
             else intrinsic
         )
-        a, b = engine.bases
-        I, J, K = np.eye(a.n), np.eye(b.n), np.eye(log.dim)
-        D = log.D1
-        D2 = log.D2
-        H = D2 - D
-        _, (_, _, _, G) = engine.operators(Arguments(omega=1))
-        sig = P.arr("sigma")
-        eta = P.arr("eta")
-        d12 = P.b * sig.prod()
-        va = a.s * a.J
-        vb = b.s * b.J
-        self.jump = log.gaussian_jump(P.mu_j_q, P.sigma_j, jump_nodes) - K
-        terms = [
-            (1, (G[0].real, J, K)),
-            (1, (I, G[1].real, K)),
-            (d12, (a.P, b.P, K)),
-            (P.r - P.q - P.chi_q, (I, J, D)),
-            (P.lambda_q, (I, J, self.jump)),
-            (0.5, (va, J, H)),
-            (0.5, (I, vb, H)),
-            (P.a, (a.R, b.R, H)),
-            (eta[0], (a.T, J, D)),
-            (eta[1], (I, b.T, D)),
-            (P.c21 * sig[0], (a.P, b.R, D)),
-            (P.c12 * sig[1], (a.R, b.P, D)),
-        ]
-        self.G = Tensor3((a.n, b.n, log.dim), terms)
-        e1 = I[:, 0]
-        e2 = J[:, 0]
-        one = np.outer(e1, e2)
-        V = (
-            np.outer(va[:, 0], e2)
-            + np.outer(e1, vb[:, 0])
-            + 2 * P.a * np.outer(a.R[:, 0], b.R[:, 0])
+        from .pricing.realspace import RealGenerator
+
+        self.generator = RealGenerator(
+            engine, log, jump_nodes=jump_nodes, propagation=propagation
         )
+        one, V = self.generator.one, self.generator.var
         if anchor_sigma == 0:
             cash = (P.r - P.q - P.chi_q) * log.put_d1 + P.lambda_q * log.put_jump(
                 P.mu_j_q, P.sigma_j, source_nodes
@@ -306,29 +471,37 @@ class DirectEuropean:
         self.initial = (one[:, :, None] * initial[None, None, :]).ravel(order="F")
         self._cache = {}
 
+    @property
+    def G(self):
+        return self.generator.G
+
+    @G.setter
+    def G(self, value):
+        self.generator.G = value
+        self._cache.clear()
+
+    @cached_property
+    def jump(self):
+        return self.generator.jump_matrix - np.eye(self.log.dim)
+
     def propagate(self, tau):
         if not np.isfinite(tau) or tau < 0:
             raise ValueError("Invalid duration")
         if tau in self._cache:
             return self._cache[tau]
-        n = self.G.size
         F = self.source
-        A = self.G
         if tau == 0:
-            return self.initial.reshape(A.shape, order="F").copy()
+            return self.initial.reshape(self.generator.shape, order="F").copy()
 
-        def mv(x):
-            x = x.ravel()
-            return np.r_[A.action(x[:-1]) + F * x[-1], 0.0]
-
-        def rmv(x):
-            x = x.ravel()
-            return np.r_[A.action(x[:-1], True), F @ x[:-1]]
-
-        op = LinearOperator((n + 1, n + 1), matvec=mv, rmatvec=rmv, dtype=float)
-        y = expm_multiply(tau * op, np.r_[self.initial, 1.0], traceA=tau * A.trace)[
-            :-1
-        ].reshape(A.shape, order="F")
+        y = self.generator.structured_action(self.initial, tau, source=F)
+        if y is None:
+            A = self.G
+            y = expm_multiply(
+                tau * A.affine_operator(F),
+                np.r_[self.initial, 1.0],
+                traceA=tau * A.trace,
+            )[:-1]
+        y = y.reshape(self.generator.shape, order="F")
         self._cache[tau] = y
         return y
 
@@ -348,7 +521,7 @@ class DirectEuropean:
             return DirectResult(
                 float(max(S - K, 0) if kind == "call" else max(K - S, 0)),
                 self.log.n,
-                self.engine.n,
+                self.engine.cutoff,
                 self.jump_nodes,
                 "Exact terminal payoff",
             )
@@ -362,7 +535,9 @@ class DirectEuropean:
         value = (
             p if kind == "put" else p + S * np.exp(-P.q * tau) - K * np.exp(-P.r * tau)
         )
-        return DirectResult(float(value), self.log.n, self.engine.n, self.jump_nodes)
+        return DirectResult(
+            float(value), self.log.n, self.engine.cutoff, self.jump_nodes
+        )
 
 
 @dataclass(frozen=True)

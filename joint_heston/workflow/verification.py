@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..numerics.acceptance import NumericalAccuracyError
+from ..spectral.laguerre import cutoff_setting, variance_cutoffs
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ def verify_calibration(cal, P=None, configurations=None, policy=ValidationPolicy
             raise ValueError(
                 "Supply explicit positive-grid/particle independent refinement configurations"
             )
+        n1, n2 = variance_cutoffs(n)
         configurations = []
         for lev in (1, 2):
             pn = {
@@ -102,24 +104,28 @@ def verify_calibration(cal, P=None, configurations=None, policy=ValidationPolicy
                 "jump_nodes": fs.get("jump_nodes", 48) + 8 * lev,
             }
             configurations.append(
-                {"n": n + lev, "pricing_settings": pn, "filter_settings": fn}
+                {
+                    "n": cutoff_setting((n1 + lev, n2 + lev)),
+                    "pricing_settings": pn,
+                    "filter_settings": fn,
+                }
             )
         hi = configurations[-1]
-        configurations.extend(
-            [
-                dict(hi, n=hi["n"] + 1),
-                dict(
-                    hi,
-                    pricing_settings={
-                        **hi["pricing_settings"],
-                        "log_scale": ps.get("log_scale", 6.0) * 1.2,
-                    },
-                    filter_settings={
-                        **hi["filter_settings"],
-                        "log_scale": fs.get("log_scale", 8.0) * 1.2,
-                    },
-                ),
-            ]
+        h1, h2 = variance_cutoffs(hi["n"])
+        variance_checks = [h1 + 1] if h1 == h2 else [(h1 + 1, h2), (h1, h2 + 1)]
+        configurations.extend(dict(hi, n=cutoff) for cutoff in variance_checks)
+        configurations.append(
+            dict(
+                hi,
+                pricing_settings={
+                    **hi["pricing_settings"],
+                    "log_scale": ps.get("log_scale", 6.0) * 1.2,
+                },
+                filter_settings={
+                    **hi["filter_settings"],
+                    "log_scale": fs.get("log_scale", 8.0) * 1.2,
+                },
+            )
         )
     configurations = tuple(configurations)
     if len(configurations) < 2:
@@ -230,7 +236,11 @@ def verify_calibration(cal, P=None, configurations=None, policy=ValidationPolicy
             ):
                 ok = False
             if (
-                r.diagnostics.get("filter_status") == "CELL_LAGUERRE_REPAIR_BUDGET_MET"
+                r.diagnostics.get("filter_status")
+                in (
+                    "CELL_LAGUERRE_REPAIR_BUDGET_MET",
+                    "MARGINAL_CELL_REPAIR_BUDGET_MET",
+                )
                 and max(
                     r.diagnostics.get("maximum_predictive_cell_repair", 1.0),
                     r.diagnostics.get("maximum_conditioned_cell_repair", 1.0),

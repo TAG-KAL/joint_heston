@@ -1,9 +1,39 @@
 """Signed gamma Laguerre basis and exact polynomial projections."""
 
 from dataclasses import dataclass
+from functools import cached_property
+from operator import index
 
 import numpy as np
-from scipy.special import gammaln, roots_genlaguerre
+from scipy.special import gammaln
+
+from .variance_connection import connection_factor, multiplication_family
+from .variance_multiplication import (
+    _factor_data,
+    sqrt_factor_action,
+    unit_gram,
+    variance_derivative,
+)
+
+
+def variance_cutoffs(n):
+    """Resolve a common cutoff or a pair ordered by variance factor."""
+    modes = (n, n) if np.ndim(n) == 0 else tuple(n)
+    if len(modes) != 2 or any(isinstance(k, (bool, np.bool_)) for k in modes):
+        raise ValueError("Expected a positive integer cutoff or a pair of cutoffs")
+    try:
+        shape = tuple(index(k) for k in modes)
+    except TypeError as exc:
+        raise ValueError("Variance cutoffs must be integers") from exc
+    if min(shape) < 1:
+        raise ValueError("Variance cutoffs must be positive")
+    return shape
+
+
+def cutoff_setting(shape):
+    """Represent equal resolutions by their historical scalar setting."""
+    n1, n2 = shape
+    return n1 if n1 == n2 else (n1, n2)
 
 
 @dataclass
@@ -15,17 +45,79 @@ class Basis:
     def __post_init__(self):
         if self.k <= 0 or self.s <= 0 or self.n < 1:
             raise ValueError("Invalid basis")
+
+    @cached_property
+    def _off_diagonal(self):
+        i = np.arange(1, self.n)
+        return np.sqrt(i * (self.k + (i - 1)))
+
+    @cached_property
+    def J(self):
+        upper = np.diag(self._off_diagonal, 1)
+        return np.diag(2 * np.arange(self.n) + self.k) + upper + upper.T
+
+    @cached_property
+    def T(self):
+        return np.diag(np.arange(self.n, dtype=float)) + np.diag(self._off_diagonal, 1)
+
+    @cached_property
+    def D(self):
+        return self.differentiate(np.eye(self.n))
+
+    @cached_property
+    def R(self):
+        return self.multiply(0.5, 0.0)
+
+    @cached_property
+    def P(self):
+        return self.differentiate(self.R.T, transpose=True).T
+
+    def differentiate(self, x, transpose=False):
+        """Apply the linear-time variance derivative to vector or block coefficients."""
+        if np.ndim(x) == 0 or np.shape(x)[0] != self.n:
+            raise ValueError("Expected coefficients on this variance basis")
+        return variance_derivative(x, self.k, self.s, transpose)
+
+    def leverage_action(self, x, transpose=False):
+        """Apply R D or its transpose without storing the dense R, D or P."""
+        x = np.asarray(x)
+        if x.ndim == 0 or x.shape[0] != self.n:
+            raise ValueError("Expected coefficients on this variance basis")
+        y = x if transpose else self.differentiate(x)
+        y = sqrt_factor_action(y, self.k, self.s, transpose=True)
+        y = sqrt_factor_action(y, self.k, self.s).reshape(x.shape)
+        return self.differentiate(y, transpose=True) if transpose else y
+
+    def boundary_columns(self):
+        """Boundary coupling and first omitted columns of R and D (C.13.9)."""
         n = self.n
-        j = np.arange(n)
-        off = np.sqrt(j[1:] * (j[1:] + self.k - 1))
-        self.J = np.diag(2 * j + self.k) + np.diag(off, 1) + np.diag(off, -1)
-        self.T = np.diag(j.astype(float)) + np.diag(off, 1)
-        normlog = 0.5 * (gammaln(j + 1) + gammaln(self.k) - gammaln(self.k + j))
-        m, l = np.triu_indices(n, 1)
-        self.D = np.zeros((n, n))
-        self.D[m, l] = (-1.0) ** (m + l + 1) * np.exp(normlog[l] - normlog[m]) / self.s
-        self.R = self.multiply(0.5, 0)
-        self.P = self.R @ self.D
+        edge = np.zeros(n + 1)
+        edge[-1] = 1
+        r = sqrt_factor_action(edge, self.k, self.s, transpose=True)
+        r = sqrt_factor_action(r, self.k, self.s).ravel()[:n]
+        d = variance_derivative(edge, self.k, self.s)[:n]
+        return self.s * np.sqrt(n * (self.k + (n - 1))), r, d
+
+    def displacement_factors(self, operator):
+        """Return L, H for the finite boundary defect L @ H.T in C.13.9.
+
+        The defects for R, D and P are [V,R], [V,D]+I and [V,P]+R,
+        respectively. Each factor has at most two columns.
+        """
+        coupling, r, d = self.boundary_columns()
+        edge = np.zeros(self.n)
+        edge[-1] = 1
+        if operator == "D":
+            return (coupling * d)[:, None], edge[:, None]
+        if operator == "P":
+            d = sqrt_factor_action(d, self.k, self.s, transpose=True)
+            left = sqrt_factor_action(d, self.k, self.s).ravel()
+            right = self.differentiate(r, transpose=True)
+        elif operator == "R":
+            left = right = r
+        else:
+            raise ValueError("Expected variance operator R, D or P")
+        return coupling * np.column_stack((left, -edge)), np.column_stack((edge, right))
 
     def values(self, v):
         x = np.asarray(v) / self.s
@@ -35,26 +127,52 @@ class Basis:
             a[1] = (x - self.k) / np.sqrt(self.k)
         for j in range(1, self.n - 1):
             a[j + 1] = (
-                (x - 2 * j - self.k) * a[j] - np.sqrt(j * (j + self.k - 1)) * a[j - 1]
+                (x - 2 * j - self.k) * a[j] - np.sqrt(j * (self.k + (j - 1))) * a[j - 1]
             ) / np.sqrt((j + 1) * (j + self.k))
         return a
 
-    def multiply(self, delta, t):
-        # real t with 1+s*t>0; exact polynomial quadrature
-        scale = 1 + self.s * t
-        if scale <= 0 or self.k + delta <= 0:
-            raise ValueError("Multiplication projection not integrable")
-        x, w = roots_genlaguerre(self.n, self.k + delta - 1)
-        L = self.values(self.s * x / scale)
+    def multiplication_factor(self, delta, t=0.0):
+        """Lower factor L of the finite projection of V**delta exp(-t V)."""
+        if np.ndim(t) or t != 0:
+            return connection_factor(self.n, self.k, self.s, delta, t, 0)[0]
         return (
-            (L * w)
-            @ L.T
-            * np.exp(
-                delta * np.log(self.s)
-                - gammaln(self.k)
-                - (self.k + delta) * np.log(scale)
-            )
+            self.s ** (delta / 2)
+            * _factor_data(self.n, self.k, delta, self.s * t, 0)[0]
         )
+
+    def multiply(self, delta, t):
+        if np.ndim(t) == 0 and t == 0:
+            return self.s**delta * unit_gram(self.n, self.k, delta, 0, 0)[0]
+        return self.multiplication_family((delta,), t)[0].value
+
+    def multiplication_family(self, deltas, t, order=0, tilt_order=0):
+        """Project powers at shared Laplace nodes. Include derivatives through order 2."""
+        return multiplication_family(
+            self.n, self.k, self.s, deltas, t, order, tilt_order
+        )
+
+    def multiplication_jet(self, delta=0.5, t=0.0):
+        """All ordinary first and second partials in physical shape, scale and tilt."""
+        return self.multiplication_family((delta,), t, order=2, tilt_order=2)[0]
+
+    def multiplication_derivatives(self, delta=0.5, t=0.0):
+        """Value and k, s, kk, ks, ss derivatives at fixed physical tilt."""
+        if np.ndim(t) == 0 and t == 0:
+            # At zero tilt the normalized recurrence specializes to a binomial
+            # and an overall scale power. Reuse its shape partials across scales.
+            B, Bk, Bkk = (
+                self.s**delta * a for a in unit_gram(self.n, self.k, delta, 0, 2)
+            )
+            return (
+                B,
+                Bk,
+                delta / self.s * B,
+                Bkk,
+                delta / self.s * Bk,
+                delta * (delta - 1) / self.s**2 * B,
+            )
+        jet = self.multiplication_family((delta,), t, 2)[0]
+        return jet.value, jet.k, jet.s, jet.kk, jet.ks, jet.ss
 
     def project(self, d, delta=0):
         den = 1 - self.s * d

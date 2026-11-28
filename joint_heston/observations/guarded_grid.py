@@ -76,12 +76,14 @@ class GuardedGridFilter(PositiveGridFilter):
             for x in (max_predictive_exit, max_conditioned_exit, max_predictive_loss)
         ):
             raise ValueError("Invalid filter exit budgets")
+        fixed = "variance_nodes" in kw and kw["variance_nodes"] is not None
         if "variance_nodes" not in kw:
             kw["variance_nodes"] = variance_grid(
                 engine.params, counts, tail, include, kw.get("measure", "P")
             )
         # Total, safe and temporaries all use this budget per stored tensor.
         super().__init__(engine, **kw)
+        self.fixed_nodes = fixed
         self.max_predictive_exit = max_predictive_exit
         self.max_conditioned_exit = max_conditioned_exit
         self.max_predictive_loss = max_predictive_loss

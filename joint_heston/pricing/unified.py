@@ -10,6 +10,7 @@ from scipy.special import roots_legendre
 from ..admissibility import boundary
 from ..contracts import (
     Asian,
+    Barrier,
     Forward,
     Futures,
     InversePerpetual,
@@ -229,6 +230,25 @@ class PricingEngine:
             )
             return self.last_path.value
         if isinstance(contract, American):
+            if kwargs.get("american_method") == "lifted":
+                from .lifted_obstacle import solve_lifted_american
+
+                self.last_american = solve_lifted_american(
+                    self,
+                    contract,
+                    S,
+                    v,
+                    steps=kwargs.get("exercise_steps", 24),
+                    collocation_points=kwargs.get("collocation_points", 17),
+                    tolerance=kwargs.get("obstacle_tolerance", 1e-4),
+                    max_dim=kwargs.get("max_dim", 900),
+                    max_rows=kwargs.get("max_rows", 30000),
+                    exchange_batch=kwargs.get("exchange_batch", 24),
+                    max_exchange=kwargs.get("max_exchange", 6),
+                    rho=kwargs.get("vi_rho", 1.0),
+                    maxiter=kwargs.get("vi_maxiter", 3000),
+                )
+                return self.last_american.value
             if kwargs.get("american_method", "penalty") == "implicit":
                 from .implicit_obstacle import solve_implicit_obstacle
 
@@ -565,12 +585,16 @@ class PricingEngine:
             self.options.price(o, S[0], V[0])
             key = (o.kind, o.payoff, o.maturity, (), (), None, None, stock)
             H = self.options._cache[key]
-            L = np.column_stack([solver.log.values(z) for z in x])
             a, b = [base.values(V[:, i]) for i, base in enumerate(E.bases)]
-            return scale * (
-                solver.anchor(x, H.left, H.right)
-                + np.einsum("im,jm,km,ijk->m", a, b, L, H.coefficients, optimize=True)
-            )
+            if np.all(x == x[0]):
+                Hx = H.coefficients @ solver.log.values(x[0])
+                values = (a * (Hx @ b)).sum(axis=0)
+            else:
+                L = np.column_stack([solver.log.values(z) for z in x])
+                values = np.einsum(
+                    "im,jm,km,ijk->m", a, b, L, H.coefficients, optimize=True
+                )
+            return scale * (solver.anchor(x, H.left, H.right) + values)
         return np.array(
             [self.price(contract, s, v, quantity, **kwargs) for s, v in zip(S, V)]
         )
@@ -605,6 +629,36 @@ class PricingEngine:
         return self
 
     def structural_sensitivity(self, contract, S, v, direction, **kwargs):
+        from ..contracts.funding_rule import FeedbackPerpetual
+
+        if isinstance(contract, FeedbackPerpetual):
+            from ..differentiation.funding_jets import feedback_structural_second
+            from ..differentiation.matched import Sensitivity
+
+            r = feedback_structural_second(
+                self, contract, S, v, direction, np.zeros(19), **kwargs
+            )
+            return Sensitivity(r.value, r.first_x, r.method, r.notes)
+        if isinstance(contract, DiscreteVariance):
+            from ..differentiation.discrete_variance import discrete_variance_second
+            from ..differentiation.matched import Sensitivity
+
+            r = discrete_variance_second(
+                self, contract, S, v, direction, np.zeros(19), **kwargs
+            )
+            return Sensitivity(r.value, r.first_x, r.method, r.notes)
+        if (
+            isinstance(contract, (DiscreteLookback, ContinuousLookback))
+            or isinstance(contract, Barrier)
+            and not contract.option.exercise
+        ):
+            from ..differentiation.linear_events import linear_event_second
+            from ..differentiation.matched import Sensitivity
+
+            r = linear_event_second(
+                self, contract, S, v, direction, np.zeros(19), **kwargs
+            )
+            return Sensitivity(r.value, r.first_x, r.method, r.notes)
         if isinstance(contract, VarianceOption):
             from ..differentiation.matched import Sensitivity
             from ..differentiation.variance_option import variance_option_second
@@ -634,6 +688,30 @@ class PricingEngine:
     def structural_second(
         self, contract, S, v, direction_x, direction_y=None, **kwargs
     ):
+        from ..contracts.funding_rule import FeedbackPerpetual
+
+        if isinstance(contract, FeedbackPerpetual):
+            from ..differentiation.funding_jets import feedback_structural_second
+
+            return feedback_structural_second(
+                self, contract, S, v, direction_x, direction_y, **kwargs
+            )
+        if isinstance(contract, DiscreteVariance):
+            from ..differentiation.discrete_variance import discrete_variance_second
+
+            return discrete_variance_second(
+                self, contract, S, v, direction_x, direction_y, **kwargs
+            )
+        if (
+            isinstance(contract, (DiscreteLookback, ContinuousLookback))
+            or isinstance(contract, Barrier)
+            and not contract.option.exercise
+        ):
+            from ..differentiation.linear_events import linear_event_second
+
+            return linear_event_second(
+                self, contract, S, v, direction_x, direction_y, **kwargs
+            )
         if isinstance(contract, VarianceOption):
             from ..differentiation.variance_option import variance_option_second
 

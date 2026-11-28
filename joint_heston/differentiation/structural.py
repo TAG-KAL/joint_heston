@@ -13,6 +13,7 @@ from scipy.special import digamma, gammaln
 
 from ..model import Factor, coefficients
 from ..spectral import Tensor
+from ..spectral.variance_multiplication import unit_gram
 
 NAMES = tuple(
     f"{key}{i}" for i in (1, 2) for key in ("kappa_p", "k", "s", "rho", "kappa_q")
@@ -67,19 +68,17 @@ def shape_connection(basis, delta):
 def basis_direction(b, dk, ds):
     n = b.n
     idx = np.arange(n)
-    _m, _j = np.triu_indices(n, 1)
     Jk = np.eye(n)
     Tk = np.zeros((n, n))
     off = np.arange(1, n)
-    d = off / (2 * np.sqrt(off * (off + b.k - 1)))
+    d = off / (2 * np.sqrt(off * ((off - 1) + b.k)))
     Jk += np.diag(d, 1) + np.diag(d, -1)
     Tk += np.diag(d, 1)
     Dk = b.D * 0.5 * (digamma(b.k + idx)[:, None] - digamma(b.k + idx)[None, :])
-    C, Ck = shape_connection(b, 0.5)
-    pref = np.exp(0.5 * np.log(b.s) + gammaln(b.k + 0.5) - gammaln(b.k))
-    Rk = pref * (Ck.T @ C + C.T @ Ck + (digamma(b.k + 0.5) - digamma(b.k)) * (C.T @ C))
     dD = dk * Dk - ds / b.s * b.D
-    dR = dk * Rk + ds / (2 * b.s) * b.R
+    dR = ds / (2 * b.s) * b.R
+    if dk:
+        dR += dk * np.sqrt(b.s) * unit_gram(b.n, b.k, 0.5, 0.0, 1)[1]
     return dk * Jk, dk * Tk, dD, dR, dR @ b.D + b.R @ dD
 
 

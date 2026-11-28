@@ -77,12 +77,14 @@ def refine_filter(
                     c[0] = 0
                     H = replace(H, smoothed_means=m, smoothed_covariances=c)
                 ok = H.status != "SIGNED_MOMENTS_WARNING"
-            elif method in ("guarded_grid", "cell_laguerre"):
-                cls = (
-                    GuardedGridFilter
-                    if method == "guarded_grid"
-                    else CellLaguerreFilter
-                )
+            elif method in ("guarded_grid", "cell_laguerre", "marginal_cells"):
+                from .marginal_cells import MarginalCellLaguerreFilter
+
+                cls = {
+                    "guarded_grid": GuardedGridFilter,
+                    "cell_laguerre": CellLaguerreFilter,
+                    "marginal_cells": MarginalCellLaguerreFilter,
+                }[method]
                 if method == "guarded_grid":
                     cfg.setdefault("include", initial_variance)
                 F = cls(E, **cfg)

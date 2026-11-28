@@ -1,6 +1,8 @@
 from .mobius import (
     ReferenceError,
     affine,
+    endpoint_boundary_correction,
+    endpoint_kernel,
     scalar_matrix,
     scalar_propagator,
     scalar_solution,
@@ -11,6 +13,8 @@ __all__ = [
     "ReferenceError",
     "affine",
     "bulk",
+    "endpoint_boundary_correction",
+    "endpoint_kernel",
     "frechet",
     "hamiltonian",
     "mobius",

@@ -46,6 +46,7 @@ def positive_american(
     variance_tail=1e-5,
     jump_tail=1e-10,
     max_entries=8_000_000,
+    exit_payoff=False,
 ):
     if (
         not isinstance(c, American)
@@ -84,7 +85,7 @@ def positive_american(
     )
     dt = c.maturity / steps
     df = np.exp(-P.r * dt)
-    _raw, safe, _tail = F._step_pair(dt)
+    raw, safe, _tail = F._step_pair(dt)
     nr = len(F.grid)
     mid = nr // 2
     # The spatial grid is centered at the requested initial moneyness.
@@ -117,11 +118,38 @@ def positive_american(
             Z[:, l:h] += B @ Y[:, l + shift : h + shift]
         return df * Z
 
-    for _ in range(steps):
-        lo = np.maximum(pay, back(lo))
-        hi = np.maximum(pay, back(hi) + df * missing)
-        elo = back(elo)
-        ehi = back(ehi) + df * missing
+    if exit_payoff:
+        # The retained return bin is known even for a variance-grid exit.
+        # For log-grid exits the shifted log spot is known as well. In the
+        # binned discrete model exercise is feasible at the next date, so
+        # immediate payoff is a rigorous lower completion on these paths.
+        # At expiry it is exact for ALL retained return bins.
+        known = np.zeros_like(pay)
+        raw_mass = raw.sum(axis=(0, 2))
+        for i, R in enumerate(raw):
+            shift = i - mid
+            shifted = -np.expm1(np.minimum(x + F.grid[i], 0.0))
+            known += R.sum(1)[:, None] * shifted[None, :]
+        safe_pay = back(pay) / df
+        lost_pay = np.maximum(0.0, known - safe_pay)
+        tail_loss = np.maximum(0.0, 1 - raw_mass)[:, None]
+        for j in range(steps):
+            if j == 0:
+                lo = np.maximum(pay, back(lo) + df * lost_pay)
+                hi = np.maximum(pay, back(hi) + df * (lost_pay + tail_loss))
+                elo = back(elo) + df * lost_pay
+                ehi = back(ehi) + df * (lost_pay + tail_loss)
+            else:
+                lo = np.maximum(pay, back(lo) + df * lost_pay)
+                hi = np.maximum(pay, back(hi) + df * missing)
+                elo = back(elo)
+                ehi = back(ehi) + df * missing
+    else:
+        for _ in range(steps):
+            lo = np.maximum(pay, back(lo))
+            hi = np.maximum(pay, back(hi) + df * missing)
+            elo = back(elo)
+            ehi = back(ehi) + df * missing
     p = F.initial(v)
     lower = K * float(p @ lo[:, mid])
     upper = K * float(p @ hi[:, mid])
@@ -138,4 +166,7 @@ def positive_american(
         nr,
         F.n,
         float(missing.max()),
+        status="POSITIVE_FINITE_STOPPING_EXIT_PAYOFF_BRACKET"
+        if exit_payoff
+        else "POSITIVE_FINITE_STOPPING_BRACKET",
     )

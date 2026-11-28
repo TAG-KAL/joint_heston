@@ -63,6 +63,7 @@ class PositiveGridFilter(PositiveReturnFilter):
         self.measure = measure
         self.cache = {}
         P = engine.params
+        self.fixed_nodes = variance_nodes is not None
         if measure == "Q" and not boundary(P):
             raise ValueError("Uncertified pricing measure")
         if variance_nodes is None:

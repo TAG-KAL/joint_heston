@@ -21,12 +21,12 @@ class FXOverlay:
     def __post_init__(self):
         c = tuple(self.correlations)
         if (
-            len(c) != 4
-            or not np.isfinite(
-                [self.domestic_rate, self.volatility, self.conversion, *c]
-            ).all()
-            or self.volatility < 0
-            or self.conversion <= 0
+                len(c) != 4
+                or not np.isfinite(
+            [self.domestic_rate, self.volatility, self.conversion, *c]
+        ).all()
+                or self.volatility < 0
+                or self.conversion <= 0
         ):
             raise ValueError("Invalid FX overlay")
         object.__setattr__(self, "correlations", c)
@@ -69,9 +69,9 @@ class QuantoPerpetual:
     def funding_rate(self, P, v):
         shift = self.fx.state_drift_shift(P, v)
         return (
-            self.contract.funding_rate(P, v)
-            + shift[0]
-            + np.dot(self.contract.basis[1:], shift[1:])
+                self.contract.funding_rate(P, v)
+                + shift[0]
+                + np.dot(self.contract.basis[1:], shift[1:])
         )
 
     def gain(self, F0, F1, funding_cash=0.0):

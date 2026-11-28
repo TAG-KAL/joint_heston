@@ -19,27 +19,29 @@ from .second_order import (
 
 
 class QMomentJet:
-    def __init__(self, E, p):
+    def __init__(self, E, p, bases=None):
         self.E = E
         self.p = p
         _kp, k, s, _rho, _kq, _a, _b, _c12, _c21, _lp, _lq, _sj, _mu, _m, _sig, *_ = p
-        self.a, self.b = [BasisJet(k[i], s[i], E.n) for i in range(2)]
+        self.a, self.b = bases or [
+            BasisJet(k[i], s[i], E.variance_shape[i]) for i in range(2)
+        ]
         self.cache = {}
 
     def operators(self, z):
         kp, _k, s, rho, kq, aa, bb, c12, c21, _lp, lq, sj, mu, _m, sig, *_ = self.p
         a, b = self.a, self.b
-        I = np.eye(a.n)
+        I, J = np.eye(a.n), np.eye(b.n)
         eta = rho * sig
         drift = self.E.params.r - self.E.params.q - lq * ((mu + sj * sj / 2).exp() - 1)
         j = drift * z + lq * ((mu * z + sj * sj * z * z / 2).exp() - 1)
         beta = eta * z - kq
         c = 0.5 * z * (z - 1)
         G = [
-            -diag(np.arange(a.n)) * kp[i] + (beta[i] + kp[i]) * B.T + c * s[i] * B.J
+            -diag(np.arange(B.n)) * kp[i] + (beta[i] + kp[i]) * B.T + c * s[i] * B.J
             for i, B in enumerate((a, b))
         ]
-        base = [(1, G[0], I), (1, I, G[1]), (j, I, I)]
+        base = [(1, G[0], J), (1, I, G[1]), (j, I, J)]
         ext = [
             (aa * z * (z - 1), a.R, b.R),
             (c12 * sig[1] * z, a.R, b.P),

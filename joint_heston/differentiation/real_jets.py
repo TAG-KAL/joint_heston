@@ -5,30 +5,32 @@ The actual finite Gaussian translation rule and moving Laguerre basis are
 """
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, expm_multiply
 from scipy.special import ndtr
 
+from ..numerics.taylor import taylor_action
 from .direct_second import jump_jet, propagate, tensor3
 from .second_order import RING, BasisJet, Jet, diag, outer, parameters
 
 
 class RealJet:
-    def __init__(self, g, d, e, mixed=None):
+    def __init__(self, g, d, e, mixed=None, parameter_jet=None, bases=None):
         if g.return_weight != 1:
             raise NotImplementedError(
                 "Weighted return jets require separate contract calculus"
             )
         P = g.engine.params
         self.g = g
-        self.p = parameters(P, d, e, mixed)
+        self.p = parameters(P, d, e, mixed) if parameter_jet is None else parameter_jet
         kp, k, s, rho, kq, aa, bb, c12, c21, lp, lq, sj, mu, m, sig, _pi, *_ = self.p
-        n = g.engine.n
+        n1, n2 = g.engine.variance_shape
         log = g.log
-        I, J, K = np.eye(n), np.eye(n), np.eye(log.dim)
+        I, J, K = np.eye(n1), np.eye(n2), np.eye(log.dim)
         D, H = log.D1, log.D2
         stock = int(g.stock)
         q = g.measure == "Q"
-        self.a, self.b = a, b = [BasisJet(k[i], s[i], n) for i in range(2)]
+        self.a, self.b = a, b = bases or [
+            BasisJet(k[i], s[i], g.engine.variance_shape[i]) for i in range(2)
+        ]
         eta = rho * sig
         chi = lq * ((mu + sj * sj / 2).exp() - 1)
         self.drift = drift = P.r - P.q - chi if q else m
@@ -39,7 +41,7 @@ class RealJet:
             mu = mu + sj * sj
         self.lam, self.mu, self.sj = lam, mu, sj
         base = [
-            -diag(np.arange(n)) * kp[i] + ((kp[i] - kq[i]) * B.T if q else 0)
+            -diag(np.arange(B.n)) * kp[i] + ((kp[i] - kq[i]) * B.T if q else 0)
             for i, B in enumerate((a, b))
         ]
         va = s[0] * a.J
@@ -61,7 +63,7 @@ class RealJet:
             (c21 * sig[0], (a.P, b.R, W)),
             (c12 * sig[1], (a.R, b.P, W)),
         ]
-        self.ops = tensor3(g.G.shape, terms)
+        self.ops = tensor3(g.shape, terms)
         self.var = (
             outer(va[:, 0], J[:, 0])
             + outer(I[:, 0], vb[:, 0])
@@ -88,71 +90,90 @@ class RealJet:
         diff = L @ (w * (d2 + (-1 + 2 * stock) * d1))
         return self.one[:, :, None] * cash + 0.5 * self.var[:, :, None] * diff
 
+    def _evolve(self, initial, t, adjoint=False, sources=None):
+        values = self.g.contour_components(
+            initial, t, ops=self.ops, pairs=RING.pairs, adjoint=adjoint, sources=sources
+        )
+        if values is not None:
+            return values
+        if sources is not None:
+            # An affine terminal-value jet is a single RHS.
+            sh = self.g.shape
+            seed = Jet.pack([a.reshape(sh, order="F") for a in initial])
+            result = propagate(self.ops, [f.ravel() for f in sources], seed, t)
+            return np.stack([y.ravel(order="F")[:, None] for y in result.a])
+
+        def block(i, dense):
+            op = self.ops[i].dense() if dense else self.ops[i].linear()
+            return op.T if adjoint else op
+
+        return taylor_action(
+            RING.pairs,
+            initial,
+            t,
+            [bool(op.groups) for op in self.ops],
+            block,
+            self.ops[0].trace,
+        )
+
+    def _kernel_columns(self, X, t):
+        initial = np.zeros((RING.n, *X.shape))
+        initial[0] = X
+        return self._evolve(initial, t)
+
     def kernel(self, t):
-        n = self.g.engine.n**2
+        n = self.g.engine.variance_size
         X = np.kron(self.g.log.values(0.0)[:, None], np.eye(n))
-        Y = batch_action(self.ops, X, t)
-        return Jet.pack([a.reshape(n, self.g.log.dim, n, order="F") for a in Y.a])
+        return Jet.pack(
+            [
+                y.reshape(n, self.g.log.dim, n, order="F")
+                for y in self._kernel_columns(X, t)
+            ]
+        )
+
+    def observations(self, filter, returns, durations):
+        matrices = filter._component_observation_plan(
+            returns, durations, RING.n, self._kernel_columns, lambda t: self.kernel(t).a
+        )
+        for i in range(len(returns)):
+            result = matrices(i)
+            yield None if result is None else Jet.pack(result)
+
+    def observation_action(self, r, t, posterior):
+        n = self.g.engine.variance_size
+        log = self.g.log
+        X = np.stack([np.kron(log.values(-r), p).reshape(-1, 1) for p in posterior.a])
+        Y = self._evolve(X, t, adjoint=True)
+        return Jet.pack([log.values(0.0) @ y.reshape(log.dim, n) for y in Y])
 
     def european_coefficients(self, s, o, fun, left, right):
         F = self.source(s, left, right)
-        return propagate(
-            self.ops,
-            [x.ravel(order="F") for x in F.a],
-            s.terminal(fun, left, right).coefficients,
-            o.maturity,
-        )
+        terminal = s.terminal(fun, left, right).coefficients
+        initial = np.zeros((4, terminal.size, 1))
+        initial[0, :, 0] = terminal.ravel(order="F")
+        sources = np.stack([a.ravel(order="F")[:, None] for a in F.a])
+        Y = self._evolve(initial, o.maturity, sources=sources)
+        return Jet.pack([a.reshape(terminal.shape, order="F") for a in Y])
 
     def evaluate(self, Y, s, x, V, left, right):
         # Vectorized conditional values; evaluation states may also be jets.
         a = self.a.values(V[:, 0])
         b = self.b.values(V[:, 1])
         L = s.log.values(x)
-        return (
-            Y[:, :, :, None]
-            * a[:, None, None, :]
-            * b[None, :, None, :]
-            * L[None, None, :, None]
-        ).sum(axis=0).sum(axis=0).sum(axis=0) + s.anchor(x, left, right)
+        coefficients = Jet.pack([c @ L for c in Y.a])
+        return (a * (coefficients @ b)).sum(axis=0) + s.anchor(x, left, right)
 
 
 def batch_action(ops, X, t):
-    """Matrix-free multi-RHS exponential of the four-block Taylor generator."""
-    N = ops[0].size
-    shape = ops[0].shape
-
-    def tensor_action(op, x, adj=False):
-        Z = x.reshape(shape + (x.shape[1],), order="F")
-        out = np.zeros_like(Z)
-        for q, abc in op.terms:
-            V = Z
-            for ax, A in enumerate(abc):
-                V = np.moveaxis(np.tensordot(A.T if adj else A, V, axes=(1, ax)), 0, ax)
-            out += q * V
-        return out.reshape(N, -1, order="F")
-
-    def action(x, adj=False):
-        x = np.asarray(x)
-        vector = x.ndim == 1
-        A = x.reshape(4, N, -1)
-        Y = np.zeros_like(A)
-        for k, ps in enumerate(RING.pairs):
-            for i, j in ps:
-                if adj:
-                    Y[j] += tensor_action(ops[i], A[k], True)
-                else:
-                    Y[k] += tensor_action(ops[i], A[j])
-        out = Y.reshape(4 * N, -1)
-        return out[:, 0] if vector else out
-
-    G = LinearOperator(
-        (4 * N, 4 * N),
-        matvec=action,
-        rmatvec=lambda x: action(x, True),
-        matmat=action,
-        rmatmat=lambda x: action(x, True),
-        dtype=float,
+    initial = np.zeros((RING.n, *X.shape), dtype=X.dtype)
+    initial[0] = X
+    return Jet.pack(
+        taylor_action(
+            RING.pairs,
+            initial,
+            t,
+            [bool(op.groups) for op in ops],
+            lambda i, dense: ops[i].dense() if dense else ops[i].linear(),
+            ops[0].trace,
+        )
     )
-    init = np.vstack([X, np.zeros((3 * N, X.shape[1]))])
-    Y = expm_multiply(t * G, init, traceA=4 * t * ops[0].trace).reshape(4, N, -1)
-    return Jet.pack(Y)

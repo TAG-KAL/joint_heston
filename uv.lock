@@ -39,7 +39,7 @@ wheels = [
 
 [[package]]
 name = "joint-correlated-heston"
-version = "0.7.0"
+version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },

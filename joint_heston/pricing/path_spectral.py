@@ -48,9 +48,9 @@ def arithmetic_asian(pricer, c, S, v, accumulator_nodes=24, event_nodes=24):
     if len(fixes) == 1:
         t, w = fixes[0]
         val = (
-                w
-                * pricer.price(Option((K - c.accrued) / w, t, c.kind), S, v)
-                * np.exp(-P.r * (T - t))
+            w
+            * pricer.price(Option((K - c.accrued) / w, t, c.kind), S, v)
+            * np.exp(-P.r * (T - t))
         )
         return PathResult(float(val), "SINGLE_FIXING", accumulator_nodes)
     s = pricer.options.solver(False)
@@ -143,7 +143,7 @@ def squared_return_coefficients(E, dt):
 
 
 def discrete_variance(
-        pricer, c, S, v, accumulator_nodes=32, return_nodes=100, return_extent=1.5
+    pricer, c, S, v, accumulator_nodes=32, return_nodes=100, return_extent=1.5
 ):
     E = pricer.engine
     P = pricer.params
@@ -175,7 +175,7 @@ def discrete_variance(
         measure="Q",
     )
     grid = np.linspace(0, cap, accumulator_nodes)
-    n = E.n ** 2
+    n = E.n**2
     Y = np.zeros((len(grid), n))
     Y[:, 0] = (cap - grid) / c.denominator
     mass = 0.0
@@ -190,10 +190,10 @@ def discrete_variance(
         mass = max(mass, float(np.max(abs(total[:, 0] - np.eye(n)[:, 0]))))
         Y = np.einsum("ajk,ikb,jb->ai", W, K, Y, optimize=True)
     put = (
-            np.exp(-P.r * c.maturity)
-            * c.notional
-            * np.kron(b, a)
-            @ np.array([np.interp(c.accrued, grid, Y[:, i]) for i in range(n)])
+        np.exp(-P.r * c.maturity)
+        * c.notional
+        * np.kron(b, a)
+        @ np.array([np.interp(c.accrued, grid, Y[:, i]) for i in range(n)])
     )
     return PathResult(
         float(put + (parity if c.kind == "call" else 0.0)),
@@ -205,7 +205,7 @@ def discrete_variance(
 
 
 def continuous_variance(
-        pricer, c, S, v, accumulator_nodes=64, jump_nodes=48, jump_method="analytic"
+    pricer, c, S, v, accumulator_nodes=64, jump_nodes=48, jump_method="analytic"
 ):
     """Variance Laguerre × upwind accrued quadratic variation; exact jump law quadrature.
     Upper accumulator boundary is absorbing because the bounded put is then zero.
@@ -267,14 +267,14 @@ def continuous_variance(
     )
     X = np.zeros(T3.shape)
     X[0, 0] = (cap - grid) / c.denominator
-    Y = expm_multiply(T * T3.linear(), X.ravel(order="F"), traceA=T * T3.trace).reshape(
+    Y = expm_multiply(T * T3.operator(), X.ravel(order="F"), traceA=T * T3.trace).reshape(
         T3.shape, order="F"
     )
     l1, l2 = E.evaluation(v)
     put = (
-            c.notional
-            * np.exp(-P.r * T)
-            * np.interp(c.accrued, grid, np.einsum("i,j,ijk->k", l1, l2, Y))
+        c.notional
+        * np.exp(-P.r * T)
+        * np.interp(c.accrued, grid, np.einsum("i,j,ijk->k", l1, l2, Y))
     )
     return PathResult(
         float(put + (parity if c.kind == "call" else 0.0)),
@@ -284,16 +284,16 @@ def continuous_variance(
 
 
 def continuous_lookback(
-        pricer,
-        c,
-        S,
-        v,
-        nodes=12,
-        upper_multiple=3.0,
-        barrier_modes=24,
-        barrier_nodes=160,
-        remote_width=2.0,
-        moment_order=1.5,
+    pricer,
+    c,
+    S,
+    v,
+    nodes=12,
+    upper_multiple=3.0,
+    barrier_modes=24,
+    barrier_nodes=160,
+    remote_width=2.0,
+    moment_order=1.5,
 ):
     from ..contracts.continuous import ContinuousBarrier
 
@@ -336,12 +336,12 @@ def continuous_lookback(
         try:
             moment = pricer.engine.evaluate(Arguments(z=p, omega=1), T, v).value.real
             tail = (
-                    np.exp(-P.r * T)
-                    * S ** p
-                    * np.exp(p * max(P.r - P.q, 0.0) * T - p * (P.r - P.q) * T)
-                    * moment
-                    * hi ** (1 - p)
-                    / (p - 1)
+                np.exp(-P.r * T)
+                * S**p
+                * np.exp(p * max(P.r - P.q, 0.0) * T - p * (P.r - P.q) * T)
+                * moment
+                * hi ** (1 - p)
+                / (p - 1)
             )
         except (ValueError, RuntimeError, FloatingPointError):
             tail = np.inf
