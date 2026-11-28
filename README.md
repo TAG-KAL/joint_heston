@@ -18,7 +18,7 @@ python -m pytest -q tests/test_matrix_free_woodbury.py tests/test_matrix_free_pr
 To fit all 19 structural coordinates using simulated returns and option quotes with hidden variance states:
 
 ```sh
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_c13_calibration --panel latent --backend taylor
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.calibration.synthetic_market --panel latent --backend taylor
 ```
 
 Reproduction commands for individual performance experiments are in the [C.12](docs/correlated/c12_algebraic_laguerre_and_observations.md) and [C.13](docs/correlated/c13_canonical_variance_resolvents.md) numerical notes.
@@ -29,7 +29,7 @@ Reproduction commands for individual performance experiments are in the [C.12](d
 
 Run `python -m examples.binary_asian_perp` to price the claim under Q and size a static linear-perpetual hedge under the physical measure. The example holds one long binary, fits the hedge on simulated gains including funding, and reports expiry P&L dispersion on a second set of paths.
 
-Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_binary_asian` for pricing times, Monte Carlo standard errors, a finer Euler grid and held-out hedge results.
+Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.contracts.binary_asian_hedge` for pricing times, Monte Carlo standard errors, a finer Euler grid and held-out hedge results.
 
 ## New v0.8 interfaces
 
@@ -64,17 +64,17 @@ print(
 - `structural_second` now includes discrete barriers without exercise, discrete/continuous lookback and discrete variance contracts. It preserves the selected finite valuation.
 - `optimize_cross_margin` evaluates actual nonlinear shared-wallet ledgers on integer lot lattices; budgeted search is explicitly not a global optimum certificate.
 
-Run `python -m examples.hardening_v08` to reproduce the finite certificate and rejection cases. Prior v0.7 examples and documentation below remain applicable.
+Run `python -m benchmarks.diagnostics.certificates_and_rejections` to reproduce the finite certificate and rejection cases. Prior v0.7 examples and documentation below remain applicable.
 
 ## Install and run
 
 ```bash
 python -m pip install -e ".[test]"
 python -m pytest -q
-python -m examples.hardening_v08
-python -m examples.hardening
-python -m examples.benchmark_paths
-python -m examples.benchmark_tensor
+python -m benchmarks.diagnostics.certificates_and_rejections
+python -m benchmarks.diagnostics.finite_system_checks
+python -m benchmarks.contracts.asian_vs_monte_carlo
+python -m benchmarks.spectral.kernel_contractions
 ```
 
 ## Migration and compatibility
@@ -126,7 +126,7 @@ Additional APIs: `solve_implicit_obstacle`, `positive_american`, `CellLaguerreFi
 
 This release hardens v0.5. It preserves the canonical 19-parameter model and the direct Laguerre architecture. It does not claim a completed production library. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
-Install with `python -m pip install -e ".[test]"`, run `python -m pytest -q`, and run `python -m examples.hardening_workflows`. For repeatable timing use one BLAS thread.
+Install with `python -m pip install -e ".[test]"`, run `python -m pytest -q`, and run `python -m benchmarks.diagnostics.workflow_checks`. For repeatable timing use one BLAS thread.
 
 ## New workflows
 
@@ -165,7 +165,7 @@ curv = cal.curvature(free=("log_kappa_q1",), method="analytic")
 # pr.price_checked(contract, 100, v, controls={...})
 ```
 
-New APIs: `GuardedGridFilter`, `Wallet`, `MarginLeg`, `settle_cross_margin`, `cross_margin_scenarios`, `select_cross_margin`, `ValidationPolicy`, `JointCalibration.verify`, `JointCalibration.fit_verified`, `PricingEngine.price_checked`. See `examples/hardening_workflows.py` and `tests/test_v06.py` for executable uses. Continuous barrier derivatives accept `modes`, `nodes`, `remote_width` to match the price settings `barrier_modes`, `barrier_nodes`, and remote boundary. No general analytic derivative guarantee for path/exercise events or particle/positive-grid likelihoods. Shared margin uses supplied FX paths and explicit liquidation conventions, not venue-specific rules.
+New APIs: `GuardedGridFilter`, `Wallet`, `MarginLeg`, `settle_cross_margin`, `cross_margin_scenarios`, `select_cross_margin`, `ValidationPolicy`, `JointCalibration.verify`, `JointCalibration.fit_verified`, `PricingEngine.price_checked`. See `benchmarks/diagnostics/workflow_checks.py` and `tests/test_v06.py` for executable uses. Continuous barrier derivatives accept `modes`, `nodes`, `remote_width` to match the price settings `barrier_modes`, `barrier_nodes`, and remote boundary. No general analytic derivative guarantee for path/exercise events or particle/positive-grid likelihoods. Shared margin uses supplied FX paths and explicit liquidation conventions, not venue-specific rules.
 
 ---
 
@@ -182,7 +182,7 @@ This release extends v0.4, retaining its public imports and the extended 19-para
 ```bash
 python -m pip install -e ".[test]"
 python -m pytest -q
-python -m examples.remaining_workflows
+python -m benchmarks.diagnostics.derivative_and_convergence_checks
 ```
 
 For repeatable timings set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` in the shell. The examples use the illustrative `benchmark()` parameters, not market data.
@@ -383,7 +383,7 @@ v = (0.028, 0.018)
 
 ## 2. Transforms and consistent differentiation
 
-Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_characteristic` to compare the four conditional log-return transform methods under P and Q. The benchmark reports fresh-frequency timings, separate reduced-basis training costs, and differences against a higher-cutoff full Galerkin calculation at both 15 minutes and 0.04 years.
+Run `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.spectral.transform_methods` to compare the four conditional log-return transform methods under P and Q. The benchmark reports fresh-frequency timings, separate reduced-basis training costs, and differences against a higher-cutoff full Galerkin calculation at both 15 minutes and 0.04 years.
 
 Set `Engine(params, n=8, backend="schur")` to choose a matrix solver for conditional transforms. Pass `backend="dense"` to an individual `engine.evaluate(...)` call to override that choice. The transform formulation is selected independently with `method`. Inspect `result.backend` to see which backend ran, including `"analytical"` for exact shortcuts.
 
@@ -402,7 +402,7 @@ Direct log-price propagation for pricing and filtering uses its own `propagation
 This command times the same finite transform across all five backends.
 
 ```sh
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m examples.benchmark_characteristic --methods full --backends action dense schur tridiagonal contour --cutoffs 8 --reference-cutoffs 12 16
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.spectral.transform_methods --methods full --backends action dense schur tridiagonal contour --cutoffs 8 --reference-cutoffs 12 16
 ```
 
 ```python

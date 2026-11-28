@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from examples.benchmark_c13_gaussian import reference
-from examples.benchmark_performance_v09 import joint
+from benchmarks.spectral.gaussian_banded_recurrence import reference
+from benchmarks.workloads import joint
 from joint_heston.spectral import gaussian_banded as gb
 from joint_heston.spectral.log_algebra import gaussian_sequences
 

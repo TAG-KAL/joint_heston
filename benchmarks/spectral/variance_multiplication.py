@@ -17,7 +17,7 @@ from scipy.special import gammaln, roots_genlaguerre
 from joint_heston.differentiation.second_order import BasisJet, Jet, laguerre
 from joint_heston.spectral import Basis
 
-from ._benchmark import report
+from .._timing import report
 
 
 def _sqrt_gamma_ratio(k):

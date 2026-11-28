@@ -144,11 +144,11 @@ The arrays avoided at a single shift include $d$ complex inverses of size $n\tim
 
 ```sh
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-python -m examples.benchmark_c13_variance
-python -m examples.benchmark_c13_gaussian
-python -m examples.benchmark_c13
-python -m examples.benchmark_c13_calibration --panel conditional --holdout-refinement 4 12
-python -m examples.benchmark_c13_calibration --panel latent --backend taylor
+python -m benchmarks.spectral.variance_multiplication
+python -m benchmarks.spectral.gaussian_banded_recurrence
+python -m benchmarks.spectral.variance_resolvents
+python -m benchmarks.calibration.synthetic_market --panel conditional --holdout-refinement 4 12
+python -m benchmarks.calibration.synthetic_market --panel latent --backend taylor
 python -m pytest -q
 ```
 

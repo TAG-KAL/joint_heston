@@ -26,7 +26,7 @@ class RealGenerator:
         jump_nodes=48,
         return_weight=1.0,
         *,
-        propagation="taylor",
+        propagation="auto",
     ):
         if (
             not 0 <= return_weight <= 1
@@ -271,15 +271,42 @@ class RealGenerator:
             :size
         ].reshape(X.shape)
 
-    def use_contour(self, rhs_count):
+    def use_contour(self, rhs_count, time=None):
+        """Whether to propagate on the shared contour.
+
+        Under "auto" with a known duration, choose the faster method from the
+        measured crossover: Taylor (expm_multiply) work grows with t*||G||_1,
+        while the contour costs a fixed set of shifted factorizations that
+        grows with the state size. Including those factorizations on a cold
+        call, the contour wins once t*||G||_1 exceeds about 500 for states
+        under 2000 and about 2000 above (2026-11-28, single-threaded BLAS,
+        DirectEuropean, OptionPricer and filter kernels, sizes 240-11100).
+        Without a duration the original batching rule applies.
+        """
         if not self._structured:
             return False
-        return self.propagation in ("contour", "matrix_free_contour") or (
-            self.propagation == "auto"
-            and rhs_count > 1
-            and self.size > 384
-            and self._assembled_canonical_bytes <= self._auto_matrix_budget
-        )
+        if self.propagation in ("contour", "matrix_free_contour"):
+            return True
+        if (
+            self.propagation != "auto"
+            or self.size <= 384
+            or self._assembled_canonical_bytes > self._auto_matrix_budget
+        ):
+            return False
+        if time is None:
+            return rhs_count > 1
+        return time * self._operator_norm > (500.0 if self.size < 2000 else 2000.0)
+
+    @property
+    def _operator_norm(self):
+        """Cached 1-norm estimate of the current generator (G can be replaced)."""
+        cache = getattr(self, "_norm_cache", None)
+        if cache is None or cache[0] is not self.G:
+            from scipy.sparse.linalg import onenormest
+
+            cache = (self.G, float(onenormest(self.G.operator())))
+            self._norm_cache = cache
+        return cache[1]
 
     @property
     def _assembled_canonical_bytes(self):
@@ -299,7 +326,7 @@ class RealGenerator:
 
     def contour_components(self, initial, time, *, shared_directions=1, **options):
         """Use shared shifts for native (Taylor component, state, RHS) arrays."""
-        if not self.use_contour(initial.shape[-1] * shared_directions):
+        if not self.use_contour(initial.shape[-1] * shared_directions, time):
             return None
         from ..numerics.structured_exponential import contour_action
 
@@ -381,7 +408,7 @@ class EventSolver:
         stock=False,
         return_weight=1.0,
         jump_method="real",
-        propagation="taylor",
+        propagation="auto",
     ):
         if anchor_width <= 0 or quad_nodes < 8:
             raise ValueError("Invalid event quadrature")

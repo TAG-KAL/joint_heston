@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.special import gamma, roots_genlaguerre
 
-from examples.benchmark_c13_variance import _sqrt_gamma_ratio
+from benchmarks.spectral.variance_multiplication import _sqrt_gamma_ratio
 from joint_heston.spectral import Basis
 from joint_heston.spectral.variance_connection import connection_factor, raise_power
 

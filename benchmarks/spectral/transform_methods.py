@@ -5,7 +5,7 @@ each frequency once. Engine construction, offline training and the refined
 reference are outside the per-query timings.
 
 Small backend comparison:
-    python -m examples.benchmark_characteristic --cutoffs 3 --reference-cutoffs 4 5 \
+    python -m benchmarks.spectral.transform_methods --cutoffs 3 --reference-cutoffs 4 5 \
         --methods full --backends action dense schur tridiagonal contour --repeats 1
 """
 
@@ -21,7 +21,7 @@ from joint_heston.analytical import affine, bulk
 from joint_heston.engine import TRANSFORM_BACKENDS
 from joint_heston.model import coefficients
 
-from ._benchmark import report
+from .._timing import report
 
 VARIANCE = (0.028, 0.018)
 METHODS = ("full", "triangular", "continuum", "reduced")

@@ -22,7 +22,7 @@ from joint_heston.spectral.log_algebra import (
     laguerre_functions,
 )
 
-from ._benchmark import report, timed
+from .._timing import report, timed
 
 H, MU, SIGMA = 8.0, -0.05, 0.12
 MEANS = np.array([MU, -MU])

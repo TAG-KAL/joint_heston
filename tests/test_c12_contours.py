@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from examples.benchmark_c12_contours import (
+from benchmarks.spectral.contour_rules import (
     MeasuredShifts,
     fixed_contour_experiment,
     make_generator,

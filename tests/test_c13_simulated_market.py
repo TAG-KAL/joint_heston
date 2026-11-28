@@ -2,8 +2,8 @@
 
 import numpy as np
 
-from examples.benchmark_c13_calibration import market
-from examples.benchmark_performance_v09 import PRICING
+from benchmarks.calibration.synthetic_market import market
+from benchmarks.workloads import PRICING
 from joint_heston import Coordinates, Engine, PricingEngine
 
 

@@ -11,9 +11,17 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import pytest
 
+# Cases that raised. pytest-benchmark saves no row without timings, so these
+# are appended to the saved JSON and appear in reports as FAILED.
+_FAILURES = []
+
 
 def pytest_benchmark_update_machine_info(config, machine_info):
     machine_info["blas_threads"] = os.environ.get("OPENBLAS_NUM_THREADS")
+
+
+def pytest_benchmark_update_json(config, benchmarks, output_json):
+    output_json["benchmarks"].extend(_FAILURES)
 
 
 @pytest.fixture
@@ -41,6 +49,15 @@ def run(benchmark):
             )
         except Exception as exc:  # noqa: BLE001 - a failing backend is a result
             benchmark.extra_info["failed"] = f"{type(exc).__name__}: {exc}"[:200]
+            _FAILURES.append(
+                {
+                    "name": benchmark.name,
+                    "fullname": benchmark.fullname,
+                    "group": benchmark.group,
+                    "stats": {"median": float("nan")},
+                    "extra_info": dict(benchmark.extra_info),
+                }
+            )
             pytest.xfail(benchmark.extra_info["failed"])
         if accuracy is not None:
             benchmark.extra_info.update(

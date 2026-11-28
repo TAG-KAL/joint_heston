@@ -22,9 +22,9 @@ from joint_heston import (
 )
 from joint_heston.pricing.realspace import RealGenerator
 
-from ._benchmark import report, timed
-from .benchmark_fit_v09 import fit, synthetic_quotes
-from .benchmark_performance_v09 import FILTER, PRICING, V, joint
+from .._timing import report, timed
+from ..calibration.european_quote_fit import fit, synthetic_quotes
+from ..workloads import FILTER, PRICING, V, joint
 
 
 def _relative_error(actual, reference):

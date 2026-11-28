@@ -26,8 +26,8 @@ from joint_heston import (
 )
 from joint_heston.differentiation.structural import NAMES, natural_vector
 
-from ._benchmark import report
-from .benchmark_performance_v09 import FILTER, PRICING, V
+from .._timing import report
+from ..workloads import FILTER, PRICING, V
 
 SUBSTEPS_PER_DAY = 8
 

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from examples.benchmark_performance_v09 import V, joint
+from benchmarks.workloads import V, joint
 from joint_heston import Engine, JointCalibration, LogLaguerre, Option, Quote, benchmark
 from joint_heston.direct import Tensor3
 from joint_heston.numerics.canonical import ShiftedCanonical
@@ -213,7 +213,7 @@ def test_substepped_forward_adjoint_matches_dense_affine_block(mixed, t):
 def test_replayed_adjoint_gradient_is_accepted_and_matches_analytic():
     """The replay must certify only solve error, not re-charge the forward's
     discretization against |g| (which rejected accurate gradients near optima)."""
-    from examples.benchmark_performance_v09 import FREE
+    from benchmarks.workloads import FREE
     from joint_heston.workflow.joint_curvature import analytic_joint_jacobian
 
     cal = joint()

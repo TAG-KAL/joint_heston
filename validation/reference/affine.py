@@ -105,10 +105,15 @@ def closed_form_transform(P, z, tau, v, measure="Q"):
     Uses the root x_- = (-b - d)/(2 alpha), Re d >= 0, and
     g = x_-/x_+, which avoids the principal-branch logarithm discontinuity.
     """
+    A, B = closed_form_exponents(P, z, tau, measure)
+    return np.exp(A + B @ np.asarray(v, float))
+
+
+def closed_form_exponents(P, z, tau, measure="Q"):
+    """Affine exponents (A, B) with E[exp(z dX)] = exp(A + B . v), vectorised over z."""
     _require_decoupled(P)
     a = affine_parameters(P, measure)
     z = np.asarray(z, complex)
-    v = np.asarray(v, float)
     zz = z[..., None]
     b = a.eta * zz - a.kappa
     c = zz * (zz - 1) / 2
@@ -120,4 +125,44 @@ def closed_form_transform(P, z, tau, v, measure="Q"):
     B = x_minus * (1 - e) / (1 - g * e)
     log_ratio = np.log((1 - g * e) / (1 - g))
     A = (a.beta * (x_minus * tau - log_ratio / a.alpha)).sum(-1)
-    return np.exp(A + _jump_exponent(a, z) * tau + B @ v)
+    return A + _jump_exponent(a, z) * tau, B
+
+
+def gamma_prior_density(P, r, tau, shape, scale, measure="P", rtol=1e-11):
+    """Exact return density over one bar when the starting variances are
+    independent gamma(shape_j, scale_j): the first step of a spectral filter
+    whose prior coefficients are e_0 of that gamma reference basis.
+
+    E[exp(iu dX)] = exp(A) prod_j (1 - scale_j B_j)^(-shape_j) decays only
+    algebraically (gamma mass near zero variance). The half-line integral uses
+    the trapezoid rule, whose aliasing period 2 pi / h covers the density's
+    support, up to U, plus the integration-by-parts tail
+    int_U^inf e^{-iur} Psi du ~ Psi(U) e^{-iUr} / (ir). U doubles until two
+    successive values agree to rtol. Requires r != 0.
+    """
+    if r == 0:
+        raise ValueError("The tail correction needs a nonzero return")
+    shape, scale = np.asarray(shape, float), np.asarray(scale, float)
+
+    def transform(u):
+        A, B = closed_form_exponents(P, 1j * u, tau, measure)
+        return np.exp(A - (shape * np.log1p(-scale * B)).sum(-1))
+
+    # Period well beyond the return and its jump/diffusion tails.
+    period = 2 * (abs(r) + 3.0 + 40 * np.sqrt(tau))
+    h = 2 * np.pi / period
+    total, previous, start, U = 0.0, None, 0, 4096 * h
+    while True:
+        u = h * np.arange(start, int(U / h) + 1)
+        w = np.full(len(u), h)
+        if start == 0:
+            w[0] /= 2
+        total += (w * np.exp(-1j * u * r) * transform(u)).sum().real
+        end = u[-1] + h / 2
+        tail = (transform(end) * np.exp(-1j * end * r) / (1j * r)).real
+        value = (total + tail) / np.pi
+        if previous is not None and abs(value - previous) <= rtol * abs(value):
+            return value
+        if U > 1e9:
+            raise ArithmeticError("Gamma-prior density did not converge")
+        previous, start, U = value, len(u) + start, 2 * U

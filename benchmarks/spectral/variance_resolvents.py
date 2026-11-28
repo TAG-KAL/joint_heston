@@ -11,8 +11,8 @@ from joint_heston.analytical.mobius import endpoint_factors, endpoint_kernel
 from joint_heston.differentiation.real_jets import RealJet
 from joint_heston.pricing.realspace import RealGenerator
 
-from ._benchmark import report, timed
-from .benchmark_performance_v09 import joint
+from .._timing import report, timed
+from ..workloads import joint
 
 
 def relative(x, reference):

@@ -431,7 +431,7 @@ class DirectEuropean:
         source_nodes=100,
         anchor_sigma=0.15,
         jump_method="real",
-        propagation="taylor",
+        propagation="auto",
     ):
         self.engine = engine
         self.params = P = engine.params

@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from examples.benchmark_fit_v09 import PRICING, synthetic_quotes
-from examples.benchmark_performance_v09 import joint
+from benchmarks.calibration.european_quote_fit import PRICING, synthetic_quotes
+from benchmarks.workloads import joint
 from joint_heston import Engine, JointCalibration, LogLaguerre, MarketData, benchmark
 from joint_heston.analytical import endpoint_boundary_correction, endpoint_kernel
 from joint_heston.analytical.mobius import endpoint_action, endpoint_factors

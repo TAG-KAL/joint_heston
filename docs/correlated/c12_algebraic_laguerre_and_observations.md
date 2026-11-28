@@ -362,10 +362,10 @@ For comparable CPU timings set the BLAS environment before launching Python. The
 
 ```sh
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-python -m examples.benchmark_c12_laguerre
-python -m examples.benchmark_c12_contours --case all --runs 2
-python -m examples.benchmark_c12
+python -m benchmarks.spectral.jump_mark_methods
+python -m benchmarks.spectral.contour_rules --case all --runs 2
+python -m benchmarks.spectral.propagator_comparison
 python -m pytest -q
 ```
 
-The Laguerre driver compares independent integration, cached and uncached coefficient construction, fixed-order and adaptive real rules, the forward recurrence, complete projected matrices and batched translations. The contour driver records its node convention, setup and amortized costs, solve residuals and independent kernel errors. Its fixed-node experiment specifies the half-contour extent and endpoint convention explicitly. The supplied notes give node counts without those settings. Its optional GMRES comparison uses the same shifted native generator on both runs. Run `python -m examples.benchmark_c12 --case algebra` for the raw derivative identity, dense spectra, commutator singular values, and every column of the P and Q generators and their adjoints. The same driver compares mark laws on identical synthetic observations. Its `--case calibration` compares propagators at one fixed Hermite law, timing the analytical Jacobian, Hessian and optimizer separately.
+The Laguerre driver compares independent integration, cached and uncached coefficient construction, fixed-order and adaptive real rules, the forward recurrence, complete projected matrices and batched translations. The contour driver records its node convention, setup and amortized costs, solve residuals and independent kernel errors. Its fixed-node experiment specifies the half-contour extent and endpoint convention explicitly. The supplied notes give node counts without those settings. Its optional GMRES comparison uses the same shifted native generator on both runs. Run `python -m benchmarks.spectral.propagator_comparison --case algebra` for the raw derivative identity, dense spectra, commutator singular values, and every column of the P and Q generators and their adjoints. The same driver compares mark laws on identical synthetic observations. Its `--case calibration` compares propagators at one fixed Hermite law, timing the analytical Jacobian, Hessian and optimizer separately.

@@ -2,7 +2,7 @@
 
 import argparse
 
-from .benchmark_performance_v09 import kernel, measure
+from ..workloads import kernel, measure
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

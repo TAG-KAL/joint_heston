@@ -54,12 +54,22 @@ def test_direct_maturities_chain_from_cached_states(engine):
         np.testing.assert_allclose(chained.propagate(tau), fresh, rtol=0, atol=1e-13)
 
 
-def test_option_surface_chains_maturities(engine):
+@pytest.mark.parametrize(
+    ("propagation", "tolerance"),
+    # One fixed method: chaining is exact to roundoff. "auto" may use Taylor
+    # on a short chained segment and the contour on the full maturity, which
+    # agree to the contour's certified relative tolerance (1e-10).
+    [("taylor", 1e-12), ("auto", 1e-10)],
+)
+def test_option_surface_chains_maturities(engine, propagation, tolerance):
     contracts = [Option(K, T, "put") for T in (0.4, 0.1, 0.25) for K in (90, 100)]
-    surface = OptionPricer(engine, log_modes=10).surface(contracts, 100.0, V)
+    pricer = OptionPricer(engine, log_modes=10, propagation=propagation)
+    surface = pricer.surface(contracts, 100.0, V)
     for o, value in zip(contracts, surface):
-        fresh = OptionPricer(engine, log_modes=10).price(o, 100.0, V)
-        assert abs(value - fresh) < 1e-12
+        fresh = OptionPricer(engine, log_modes=10, propagation=propagation).price(
+            o, 100.0, V
+        )
+        assert abs(value - fresh) < tolerance * max(1.0, abs(fresh))
 
 
 def test_call_parity_option(engine):

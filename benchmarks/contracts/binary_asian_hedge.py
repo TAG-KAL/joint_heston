@@ -13,7 +13,7 @@ from joint_heston import (
     price_path,
 )
 
-from ._benchmark import report, timed
+from .._timing import report, timed
 
 
 def main():
@@ -21,9 +21,9 @@ def main():
     spot, variance = 100.0, (0.028, 0.018)
     binary = BinaryAsian(strike=spot, cash=1.0)
     repeats = 3
-    # Warm the pricing path before timing. Repeats use the same seed so only
-    # wall time is aggregated; the reported SE is for one run.
+
     price_path(model, binary, spot, variance, paths=256, steps=30, seed=1)
+
     for paths, steps, seed in (
         (4096, 30, 101),
         (16384, 30, 102),

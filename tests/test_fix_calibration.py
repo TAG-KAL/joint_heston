@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from examples.benchmark_performance_v09 import FILTER, FREE, PRICING, V, joint
+from benchmarks.workloads import FILTER, FREE, PRICING, V, joint
 from joint_heston import JointCalibration, MarketData, Option, Quote, benchmark
 from joint_heston.differentiation.coordinates import chart_jet
 from joint_heston.differentiation.realspace import direct_sensitivity

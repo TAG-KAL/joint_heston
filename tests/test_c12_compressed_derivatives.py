@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from examples.benchmark_performance_v09 import joint
+from benchmarks.workloads import joint
 from joint_heston import DirectReturnFilter, Engine, benchmark
 from joint_heston.differentiation.real_jets import RealJet
 from joint_heston.observations import scores

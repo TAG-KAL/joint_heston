@@ -46,12 +46,13 @@ Each entry is today's measured error against the independent reference. A test f
 ## Benchmarks (`benchmarks/`, pytest-benchmark)
 
 ```sh
-OPENBLAS_NUM_THREADS=1 pytest benchmarks --benchmark-autosave   # ~40 s, saves .benchmarks/…/NNNN_*.json
+OPENBLAS_NUM_THREADS=1 pytest benchmarks --benchmark-autosave   # full suite; use -k for a subset; saves .benchmarks/…/NNNN_*.json
 python -m benchmarks.report                                     # work–precision table of the latest run
 python -m benchmarks.report 0001 0002                           # flags >20% slower or >2x less accurate; exit 1
 ```
 
-- Every case records its error next to its time, in `extra_info`: exact for decoupled cases, `self_converged_error` against n=24 for correlated ones. A speedup that costs accuracy shows up in the same row.
+- Every case records its error next to its time, in `extra_info`: exact for decoupled cases, `self_converged_error` against a higher-resolution run for correlated and path cases. A speedup that costs accuracy shows up in the same row.
+- The suite covers transforms, European surfaces, Greeks, exotic contracts, return filtering and calibration derivatives; [benchmarks/README.md](../benchmarks/README.md) lists each file's cases, references and the standalone drivers.
 - Each round builds fresh state through `setup`, so result caches never turn a benchmark into a dictionary lookup.
 - A backend that raises is recorded as `failed` (xfail) rather than crashing the run.
 - Run on an idle machine with single-threaded BLAS. Concurrent work roughly doubles some timings.

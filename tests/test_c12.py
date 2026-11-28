@@ -8,7 +8,7 @@ from scipy.integrate import quad_vec
 from scipy.linalg import expm, null_space
 from scipy.special import eval_laguerre, poch, roots_laguerre, roots_legendre
 
-from examples.benchmark_performance_v09 import PRICING, V, joint
+from benchmarks.workloads import PRICING, V, joint
 from joint_heston import (
     Arguments,
     DirectEuropean,

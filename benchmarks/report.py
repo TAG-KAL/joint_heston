@@ -14,14 +14,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(".benchmarks")
-METRICS = (
-    "error",
-    "self_converged_error",
-    "call_error",
-    "put_error",
-    "parity_residual",
-    "relative_residual",
-)
+# Any recorded metric whose name ends with one of these is an error to track.
+ERROR_SUFFIXES = ("error", "residual", "mismatch")
+
+
+def _metrics(info):
+    return {
+        k: v
+        for k, v in info.items()
+        if isinstance(v, (int, float)) and k.endswith(ERROR_SUFFIXES)
+    }
 
 
 def _runs():
@@ -43,7 +45,7 @@ def _load(path):
         rows[b["fullname"].split("::", 1)[1]] = {
             "median": b["stats"]["median"],
             "failed": info.get("failed"),
-            **{m: info[m] for m in METRICS if m in info},
+            **_metrics(info),
         }
     return data, rows
 
@@ -53,7 +55,7 @@ def _fmt(row):
         return "-"
     if row.get("failed"):
         return "FAILED"
-    errs = " ".join(f"{m}={row[m]:.1e}" for m in METRICS if m in row)
+    errs = " ".join(f"{m}={v:.1e}" for m, v in _metrics(row).items())
     return f"{row['median'] * 1e3:9.1f} ms  {errs}"
 
 
@@ -82,8 +84,8 @@ def main(argv=None):
         if o and n and not (o.get("failed") or n.get("failed")):
             if n["median"] > (1 + a.time) * o["median"]:
                 notes.append(f"SLOWER x{n['median'] / o['median']:.2f}")
-            for m in METRICS:
-                if m in o and m in n and n[m] > a.error * max(o[m], 1e-15):
+            for m in _metrics(n):
+                if m in o and n[m] > a.error * max(o[m], 1e-15):
                     notes.append(f"{m} WORSE x{n[m] / max(o[m], 1e-15):.1f}")
         elif o and n and n.get("failed") and not o.get("failed"):
             notes.append("NOW FAILS")

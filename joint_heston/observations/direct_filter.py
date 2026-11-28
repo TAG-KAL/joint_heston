@@ -23,11 +23,17 @@ class DirectReturnFilter:
         measure="P",
         *,
         observation_method="kernel",
-        propagation="taylor",
+        propagation="auto",
         jump_method="real",
     ):
         self.engine = engine
-        if observation_method not in ("kernel", "directed", "compressed", "auto"):
+        if observation_method not in (
+            "kernel",
+            "directed",
+            "compressed",
+            "auto",
+            "fourier",
+        ):
             raise ValueError("Unknown return observation method")
         if np.isnan(max_entries) or max_entries < 1:
             raise ValueError("Expected a positive storage budget")
@@ -39,6 +45,11 @@ class DirectReturnFilter:
         )
         self.n = engine.variance_size
         self.cache = OrderedDict()
+        self.fourier = None
+        if observation_method == "fourier":
+            from .fourier import FourierObservation
+
+            self.fourier = FourierObservation(self)
         if (
             observation_method == "kernel"
             and self.generator.size * self.n > max_entries
@@ -76,6 +87,10 @@ class DirectReturnFilter:
     def observation(self, r, tau):
         if not np.isfinite(r):
             raise ValueError("Nonfinite return")
+        if self.fourier is not None:
+            if not np.isfinite(tau) or tau <= 0:
+                raise ValueError("Positive observation duration required")
+            return self.fourier.matrix(r, tau)
         if self.observation_method != "kernel":
             A = self._observation_plan([r], [tau])(0)
             if A is None:
@@ -101,6 +116,9 @@ class DirectReturnFilter:
             or tau <= 0
         ):
             raise ValueError("Invalid return, duration or variance coefficients")
+        if self.fourier is not None:
+            A = self.fourier.matrix(r, tau)
+            return ((A.T if transpose else A) @ v.reshape(self.n, -1)).reshape(v.shape)
         ev, delta = self.log.values(-r), self.log.values(0.0)
         start, end = (ev, delta) if transpose else (delta, ev)
         x = np.kron(start[:, None], v.reshape(self.n, -1))
@@ -199,6 +217,20 @@ class DirectReturnFilter:
 
         return at
 
+    @staticmethod
+    def _check_observations(returns, durations):
+        returns = np.asarray(returns, float)
+        durations = np.broadcast_to(durations, returns.shape)
+        if (
+            returns.ndim != 1
+            or not np.isfinite(returns).all()
+            or not np.isfinite(durations).all()
+            or np.any(durations <= 0)
+        ):
+            raise ValueError(
+                "Finite returns and positive finite observation durations required"
+            )
+
     def _compress_duration(self, t, values, components, block, propagate):
         rows = np.array([self.log.values(-r) for r in values])
         matrices = np.empty((len(values), components, self.n, self.n))
@@ -217,6 +249,10 @@ class DirectReturnFilter:
         return {(r, t): a for r, a in zip(values, matrices)}
 
     def _observation_plan(self, returns, durations):
+        if self.fourier is not None:
+            self._check_observations(returns, durations)
+            plan = self.fourier.plan(returns, durations)
+            return lambda index: plan(index)[0]
         matrices = self._component_observation_plan(
             returns,
             durations,

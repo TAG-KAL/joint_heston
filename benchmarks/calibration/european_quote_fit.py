@@ -13,7 +13,7 @@ from joint_heston import (
     benchmark,
 )
 
-from .benchmark_performance_v09 import PRICING, V, measure
+from ..workloads import PRICING, V, measure
 
 
 def synthetic_quotes():

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.special import gammaln, roots_genlaguerre
 
-from examples.benchmark_c13_variance import decimal_diagonals
+from benchmarks.spectral.variance_multiplication import decimal_diagonals
 from joint_heston.differentiation.quadrature import multiply_direction
 from joint_heston.differentiation.second_order import BasisJet, Jet
 from joint_heston.spectral import Basis

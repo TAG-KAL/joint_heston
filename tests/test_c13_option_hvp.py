@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from examples.benchmark_performance_v09 import FILTER, PRICING, V, joint
+from benchmarks.workloads import FILTER, PRICING, V, joint
 from joint_heston import JointCalibration, MarketData, Option, Quote, benchmark
 from joint_heston.pricing.realspace import RealGenerator
 
